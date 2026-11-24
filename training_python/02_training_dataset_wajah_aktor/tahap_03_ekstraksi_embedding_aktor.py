@@ -20,9 +20,11 @@ for path_tambahan in [FOLDER_ROOT, FOLDER_TRAINING_PYTHON, FOLDER_SUBMODUL_INI, 
 import konfigurasi_training as konfig
 from facenet.embedding_generator import (
     muat_model_hasil_training_facenet,
-    ekstrak_vektor_embedding_wajah,
+    ekstrak_embedding_wajah_tahan_tolehan,
     simpan_vektor_embedding_ke_npy,
 )
+from recognition.embedding_matcher import bentuk_centroid_tahan_outlier
+from recognition.euclidean_distance import hitung_jarak_euclidean
 
 
 def kirim_sinyal_reload_ke_yolo_service(url_dasar_service: str = "http://127.0.0.1:8002") -> tuple[bool, str]:
@@ -93,9 +95,11 @@ def buat_database_embedding_referensi(
     waktu_mulai = time.time()
     peta_manifest_produksi: dict[str, dict] = {}
     total_vektor_tersimpan = 0
+    daftar_peringatan_outlier: list[str] = []
 
     for slug_aktor, info_aktor in sorted(manifest_crop.get("aktor", {}).items()):
         daftar_file_npy_aktor = []
+        daftar_vektor_aktor_ini: list[tuple[str, np.ndarray]] = []
         folder_aktor_embedding = konfig.FOLDER_EMBEDDING_PRODUKSI / slug_aktor
         folder_aktor_embedding.mkdir(parents=True, exist_ok=True)
 
@@ -105,7 +109,8 @@ def buat_database_embedding_referensi(
                 continue
 
             array_ternormalisasi = np.load(str(path_tensor_npy)).astype(np.float32)
-            vektor_embedding_512d = ekstrak_vektor_embedding_wajah(
+            # Mengekstrak vektor gabungan asli + flip agar identik 1:1 dengan inferensi kamera web runtime
+            vektor_embedding_512d = ekstrak_embedding_wajah_tahan_tolehan(
                 array_ternormalisasi,
                 model_facenet_aktif=model_facenet,
                 sudah_ternormalisasi=True,
@@ -123,7 +128,17 @@ def buat_database_embedding_referensi(
             simpan_vektor_embedding_ke_npy(vektor_embedding_512d, path_tujuan_npy)
 
             daftar_file_npy_aktor.append(nama_file_npy)
+            daftar_vektor_aktor_ini.append((nama_file_npy, vektor_embedding_512d))
             total_vektor_tersimpan += 1
+
+        if len(daftar_vektor_aktor_ini) >= 4:
+            pusat_aktor = bentuk_centroid_tahan_outlier([v for _, v in daftar_vektor_aktor_ini])
+            for nama_npy, vektor_item in daftar_vektor_aktor_ini:
+                jarak_pusat = hitung_jarak_euclidean(vektor_item, pusat_aktor)
+                if jarak_pusat > 0.55:
+                    daftar_peringatan_outlier.append(
+                        f"  [!] Outlier kandidat di {slug_aktor}/{nama_npy}: jarak_centroid={jarak_pusat:.3f}"
+                    )
 
         if daftar_file_npy_aktor:
             peta_manifest_produksi[slug_aktor] = {
@@ -163,6 +178,10 @@ def buat_database_embedding_referensi(
     print(f"[OK] Total file .npy 512-D disimpan : {total_vektor_tersimpan} file")
     print(f"[OK] File manifest.json ditulis ke  : {konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI}")
     print(f"[*] Status sinkronisasi runtime     : {pesan_reload}")
+    if daftar_peringatan_outlier:
+        print(f"[*] Foto dengan jarak terjauh (>0.55 dari centroid) untuk tinjauan dataset:")
+        for baris_peringatan in daftar_peringatan_outlier[:15]:
+            print(baris_peringatan)
 
     return ringkasan_ekstraksi_embedding
 

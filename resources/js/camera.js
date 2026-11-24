@@ -24,12 +24,22 @@ const CameraCapture = {
     bufferCtx: null,
     yoloCanvas: null,
     yoloCtx: null,
-    YOLO_SEND_MAX_WIDTH: 480,
+    diffCanvas: null,
+    diffCtx: null,
+    YOLO_SEND_MAX_EDGE: 640,
+    MOBILE_SEND_MAX_EDGE: 480,
+    MOBILE_PIPELINE_FPS: 8,
+    MOBILE_JPEG_QUALITY: 0.70,
+    MOBILE_DIFF_SIZE: 64,
+    isMobileClient: false,
+    lastDetectedFacesHtml: '',
 
     // YOLO + FaceNet Detection State
     detectionCanvas: null,
     detectionCtx: null,
     isDetectionInFlight: false,
+    consecutiveDetectErrors: 0,
+    YOLO_FETCH_TIMEOUT_MS: 6000,
     latestDetections: [],
     facesDetectedCount: 0,
     lastYoloInferenceMs: 0,
@@ -44,7 +54,7 @@ const CameraCapture = {
     consecutiveStableFrames: 0,
     PAUSE_DIFF_THRESHOLD: 3.2,
     PAUSE_CONSECUTIVE_REQUIRED: 4,
-    SCENE_CUT_DIFF_THRESHOLD: 18.0,
+    SCENE_CUT_DIFF_THRESHOLD: 48.0,
     sceneCutEpoch: 0,
 
     // Dedicated Latest Frame Buffer (Ready for future AI processing)
@@ -64,12 +74,31 @@ const CameraCapture = {
      * Entry Point
      */
     init() {
+        this.isMobileClient = this.detectMobileDevice();
+        const pageContainer = document.querySelector('.camera-page-container');
+        if (pageContainer) {
+            pageContainer.classList.toggle('mobile-camera-mode', this.isMobileClient);
+        }
         this.cacheDOM();
         this.initBufferCanvas();
         this.initDetectionCanvas();
         this.bindEvents();
         this.checkDeviceSupport();
         this.exposePipelineAPI();
+    },
+
+    /**
+     * Mendeteksi perangkat HP/tablet agar optimasi ringan hanya aktif di HP dan tidak memengaruhi laptop
+     */
+    detectMobileDevice() {
+        const uaMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent || '');
+        const clientHintMobile = Boolean(navigator.userAgentData && navigator.userAgentData.mobile);
+        const coarseSmallScreen = Boolean(
+            window.matchMedia &&
+            window.matchMedia('(pointer: coarse)').matches &&
+            window.innerWidth <= 900
+        );
+        return uaMobile || clientHintMobile || coarseSmallScreen;
     },
 
     /**
@@ -121,6 +150,14 @@ const CameraCapture = {
         // Session 7: willReadFrequently=true for efficient getImageData in frame-difference
         this.yoloCanvas = document.createElement('canvas');
         this.yoloCtx = this.yoloCanvas.getContext('2d', { willReadFrequently: true });
+
+        // Menyiapkan kanvas mini khusus HP agar pembacaan piksel selisih gerak jauh lebih ringan di CPU
+        if (this.isMobileClient) {
+            this.diffCanvas = document.createElement('canvas');
+            this.diffCanvas.width = this.MOBILE_DIFF_SIZE;
+            this.diffCanvas.height = this.MOBILE_DIFF_SIZE;
+            this.diffCtx = this.diffCanvas.getContext('2d', { willReadFrequently: true });
+        }
     },
 
     /**
@@ -237,13 +274,18 @@ const CameraCapture = {
         this.hideError();
         this.updateStatus('connecting', 'Connecting...');
 
-        // Prefer 4:3 at 2048×1536 for phone sensor alignment — lower processing cost vs full 4096×3072
+        // Memakai resolusi lebih ringan khusus perangkat HP agar decode kamera & kanvas tidak membebani browser seluler
+        const targetWidth = this.isMobileClient ? 960 : 2048;
+        const targetHeight = this.isMobileClient ? 720 : 1536;
+        const fallbackWidth = this.isMobileClient ? 640 : 1024;
+        const fallbackHeight = this.isMobileClient ? 480 : 768;
+
         const constraints = {
             audio: false,
             video: {
                 facingMode: { ideal: this.currentFacingMode },
-                width: { ideal: 2048 },
-                height: { ideal: 1536 },
+                width: { ideal: targetWidth },
+                height: { ideal: targetHeight },
             }
         };
 
@@ -255,7 +297,7 @@ const CameraCapture = {
                 try {
                     this.mediaStream = await navigator.mediaDevices.getUserMedia({
                         audio: false,
-                        video: { facingMode: { ideal: this.currentFacingMode }, width: { ideal: 1024 }, height: { ideal: 768 } }
+                        video: { facingMode: { ideal: this.currentFacingMode }, width: { ideal: fallbackWidth }, height: { ideal: fallbackHeight } }
                     });
                 } catch (err2) {
                     this.mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
@@ -365,6 +407,9 @@ const CameraCapture = {
         this.pipelineStartTime = performance.now();
         this.totalFramesIngested = 0;
         this.isDetectionInFlight = false;
+        this.consecutiveDetectErrors = 0;
+        this.pendingYoloFrame = null;
+        this.sceneCutEpoch++;
 
         this.prevFrameData = null;
         this.consecutiveStableFrames = 0;
@@ -376,7 +421,8 @@ const CameraCapture = {
             this.elements.videoStatePill.style.display = 'flex';
         }
 
-        const intervalMs = Math.round(1000 / this.pipelineTargetFps); // ~100ms for 10 FPS
+        const activeTargetFps = this.isMobileClient ? this.MOBILE_PIPELINE_FPS : this.pipelineTargetFps;
+        const intervalMs = Math.round(1000 / activeTargetFps);
 
         // Controlled acquisition and detection timer
         this.pipelineIntervalId = setInterval(() => {
@@ -403,21 +449,22 @@ const CameraCapture = {
             this.bufferCanvas.height = height;
         }
 
-        // The full-res bufferCtx is intentionally NOT drawn continuously here
-        // to prevent extreme mobile CPU/GPU throttling (3.1M pixels at 10 FPS).
-        // Manual capture (captureManualSnapshot) draws from the video directly.
+        // Pada HP, baca selisih gerak memakai kanvas mini 64x64 dan tunda gambar ke kanvas YOLO sampai request siap dikirim
+        if (this.isMobileClient && this.diffCtx) {
+            this.diffCtx.drawImage(video, 0, 0, this.MOBILE_DIFF_SIZE, this.MOBILE_DIFF_SIZE);
+            this.computeFrameDifference(this.MOBILE_DIFF_SIZE, this.MOBILE_DIFF_SIZE, this.diffCtx);
+        } else {
+            // Menghitung skala sisi terpanjang agar frame landscape maupun portrait tetap proporsional
+            const { yoloW, yoloH } = this.computeYoloPayloadSize(width, height);
+            if (this.yoloCanvas.width !== yoloW || this.yoloCanvas.height !== yoloH) {
+                this.yoloCanvas.width = yoloW;
+                this.yoloCanvas.height = yoloH;
+            }
+            this.yoloCtx.drawImage(video, 0, 0, yoloW, yoloH);
 
-        // 1. Downsample into dedicated YOLO canvas (reduces JPEG payload ~10x for 2048→640)
-        const yoloW = Math.min(width, this.YOLO_SEND_MAX_WIDTH);
-        const yoloH = Math.round(height * (yoloW / width));
-        if (this.yoloCanvas.width !== yoloW || this.yoloCanvas.height !== yoloH) {
-            this.yoloCanvas.width = yoloW;
-            this.yoloCanvas.height = yoloH;
+            // Frame-Difference State Detection
+            this.computeFrameDifference(yoloW, yoloH, this.yoloCtx);
         }
-        this.yoloCtx.drawImage(video, 0, 0, yoloW, yoloH);
-
-        // Frame-Difference State Detection
-        this.computeFrameDifference(yoloW, yoloH);
 
         this.totalFramesIngested++;
         this.latestFrame.frameNumber = this.totalFramesIngested;
@@ -438,8 +485,8 @@ const CameraCapture = {
     /**
      * Compare current yoloCanvas pixels against previous frame to detect running vs paused video.
      */
-    computeFrameDifference(yoloW, yoloH) {
-        const currentImageData = this.yoloCtx.getImageData(0, 0, yoloW, yoloH);
+    computeFrameDifference(sampleW, sampleH, targetCtx = this.yoloCtx) {
+        const currentImageData = targetCtx.getImageData(0, 0, sampleW, sampleH);
         const currentData = currentImageData.data;
 
         if (!this.prevFrameData || this.prevFrameData.length !== currentData.length) {
@@ -628,11 +675,21 @@ const CameraCapture = {
      * Endpoint: POST /api/yolo/detect (proxied to Python micro-service)
      * Retrieves latest frame from window.IndoLensPipeline.getLatestFrame()
      */
+    computeYoloPayloadSize(videoWidth, videoHeight) {
+        const maxEdgeLimit = this.isMobileClient ? this.MOBILE_SEND_MAX_EDGE : this.YOLO_SEND_MAX_EDGE;
+        const maxEdge = Math.max(videoWidth, videoHeight);
+        const scaleDown = maxEdge > maxEdgeLimit ? (maxEdgeLimit / maxEdge) : 1;
+        return {
+            yoloW: Math.max(1, Math.round(videoWidth * scaleDown)),
+            yoloH: Math.max(1, Math.round(videoHeight * scaleDown)),
+        };
+    },
+
     async triggerYoloDetection() {
         if (!this.isStreaming || !this.isPipelineActive || this.isDetectionInFlight) return;
         if (!this.pendingYoloFrame) return;
 
-        // Consume the newest pending frame and discard any older ones automatically
+        // Mengambil frame terbaru yang menunggu dan membuang antrean lama
         const frame = this.pendingYoloFrame;
         this.pendingYoloFrame = null;
 
@@ -640,13 +697,17 @@ const CameraCapture = {
 
         this.isDetectionInFlight = true;
         const requestSceneEpoch = this.sceneCutEpoch;
+        let hadFetchError = false;
+        const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const fetchTimeoutId = abortController
+            ? setTimeout(() => abortController.abort(), this.YOLO_FETCH_TIMEOUT_MS)
+            : null;
 
         try {
-            // Mengambil gambar terbaru langsung dari elemen video tepat saat pengiriman agar tidak tertinggal frame
+            // Mengambil gambar terbaru langsung dari elemen video tepat saat pengiriman agar selaras dengan kamera HP
             const video = this.elements.video;
             if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-                const yoloW = Math.min(video.videoWidth, this.YOLO_SEND_MAX_WIDTH);
-                const yoloH = Math.round(video.videoHeight * (yoloW / video.videoWidth));
+                const { yoloW, yoloH } = this.computeYoloPayloadSize(video.videoWidth, video.videoHeight);
                 if (this.yoloCanvas.width !== yoloW || this.yoloCanvas.height !== yoloH) {
                     this.yoloCanvas.width = yoloW;
                     this.yoloCanvas.height = yoloH;
@@ -654,12 +715,12 @@ const CameraCapture = {
                 this.yoloCtx.drawImage(video, 0, 0, yoloW, yoloH);
             }
 
+            const jpegQuality = this.isMobileClient ? this.MOBILE_JPEG_QUALITY : 0.70;
             const blob = await new Promise((resolve) =>
-                this.yoloCanvas.toBlob(resolve, 'image/jpeg', 0.65)
+                this.yoloCanvas.toBlob(resolve, 'image/jpeg', jpegQuality)
             );
 
             if (!blob || !this.isStreaming || !this.isPipelineActive) {
-                this.isDetectionInFlight = false;
                 return;
             }
 
@@ -669,29 +730,52 @@ const CameraCapture = {
                 headers: {
                     'Content-Type': 'image/jpeg',
                 },
-                body: blob
+                body: blob,
+                signal: abortController ? abortController.signal : undefined,
             });
             const t_yolo_resp = performance.now();
 
             if (!response.ok) {
-                throw new Error(`YOLO detection failed (HTTP ${response.status})`);
+                let errDetail = `HTTP ${response.status}`;
+                try {
+                    const errBody = await response.json();
+                    if (errBody && errBody.message) errDetail = errBody.message;
+                } catch (_) {
+                    // Mengabaikan kegagalan parsing JSON error non-standar
+                }
+                throw new Error(`YOLO detection failed (${errDetail})`);
             }
 
             const data = await response.json();
 
-            // Abaikan respons lama apabila scene/angle kamera sudah berganti selama request berjalan
-            if (this.sceneCutEpoch !== requestSceneEpoch) {
-                return;
+            if (data.status === 'error') {
+                throw new Error(data.message || 'YOLO service returned error');
+            }
+
+            // Mengatur ulang penghitung kesalahan begitu layanan mengembalikan respons valid
+            if (this.consecutiveDetectErrors > 0) {
+                this.consecutiveDetectErrors = 0;
+                this.hideError();
+                if (this.isPipelineActive) {
+                    this.updateStatus('streaming', 'Pipeline Active');
+                }
             }
 
             if (data.status === 'success' && this.isStreaming && this.isPipelineActive) {
-                this.latestDetections = data.faces || [];
-                this.facesDetectedCount = data.faces_count || 0;
-                this.facenetProcessedCount = data.facenet_processed_count || 0;
                 this.lastYoloInferenceMs = data.inference_time_ms || Math.round(t_yolo_resp - t_req_sent);
                 this.lastFaceNetLatencyMs = data.facenet_time_ms || 0;
 
-                // Gambar kotak bounding box seketika tanpa menunggu lookup database tambahan
+                // Melewati penggambaran kotak lama hanya jika terjadi scene-cut ekstrem selama pengiriman
+                if (this.sceneCutEpoch !== requestSceneEpoch) {
+                    this.updateYoloTelemetry(0, this.lastYoloInferenceMs, this.lastFaceNetLatencyMs, []);
+                    return;
+                }
+
+                this.latestDetections = data.faces || [];
+                this.facesDetectedCount = data.faces_count || 0;
+                this.facenetProcessedCount = data.facenet_processed_count || 0;
+
+                // Menggambar kotak bounding box seketika tanpa menunggu lookup database tambahan
                 this.renderBoundingBoxes(this.latestDetections, data.frame_dimensions);
 
                 this.updateYoloTelemetry(
@@ -707,7 +791,6 @@ const CameraCapture = {
                 if (this.videoState === 'paused') {
                     this.showPauseActionOverlay();
                 } else {
-                    // Throttled MySQL active actor sync (~1.5s)
                     const liveKnown = (this.latestDetections || []).filter(f => f.status === 'known' && f.db_record && f.db_record.full_name);
                     if (liveKnown.length > 0 && (performance.now() - this.lastActiveSyncTime > 1500)) {
                         const names = [...new Set(liveKnown.map(f => f.db_record.full_name))];
@@ -716,12 +799,30 @@ const CameraCapture = {
                 }
             }
         } catch (err) {
-            console.warn('[YOLO Detection Notice]', err.message);
+            hadFetchError = true;
+            this.consecutiveDetectErrors++;
+            const errMsg = err && err.name === 'AbortError'
+                ? 'YOLO request timed out'
+                : (err ? err.message : 'Network error');
+            console.warn('[YOLO Detection Notice]', errMsg);
+
+            if (this.consecutiveDetectErrors >= 3 && this.isPipelineActive) {
+                this.updateStatus('error', 'YOLO Offline');
+                this.showError(`Detection service unreachable: ${errMsg}`);
+            }
         } finally {
+            if (fetchTimeoutId) {
+                clearTimeout(fetchTimeoutId);
+            }
             this.isDetectionInFlight = false;
 
-            if (this.pendingYoloFrame) {
-                this.triggerYoloDetection();
+            if (this.pendingYoloFrame && this.isStreaming && this.isPipelineActive) {
+                if (hadFetchError) {
+                    setTimeout(() => this.triggerYoloDetection(), 300);
+                } else {
+                    const nextYieldMs = this.isMobileClient ? 20 : 0;
+                    setTimeout(() => this.triggerYoloDetection(), nextYieldMs);
+                }
             }
         }
     },
@@ -885,7 +986,11 @@ const CameraCapture = {
             // Badge background pill
             ctx.fillStyle = 'rgba(5, 7, 14, 0.9)';
             ctx.beginPath();
-            ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 4);
+            if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 4);
+            } else {
+                ctx.rect(badgeX, badgeY, badgeW, badgeH);
+            }
             ctx.fill();
 
             // Badge border
@@ -936,7 +1041,10 @@ const CameraCapture = {
 
         if (!faces || faces.length === 0) {
             if (emptyEl) emptyEl.style.display = 'flex';
-            listEl.innerHTML = '';
+            if (!this.isMobileClient || this.lastDetectedFacesHtml !== '') {
+                listEl.innerHTML = '';
+                this.lastDetectedFacesHtml = '';
+            }
             return;
         }
 
@@ -973,7 +1081,10 @@ const CameraCapture = {
             `;
         });
 
-        listEl.innerHTML = html;
+        if (!this.isMobileClient || this.lastDetectedFacesHtml !== html) {
+            listEl.innerHTML = html;
+            this.lastDetectedFacesHtml = html;
+        }
     },
 
     /**
@@ -987,6 +1098,9 @@ const CameraCapture = {
 
         this.isPipelineActive = false;
         this.isDetectionInFlight = false;
+        this.pendingYoloFrame = null;
+        this.consecutiveDetectErrors = 0;
+        this.sceneCutEpoch++;
         this.latestFrame.status = 'IDLE';
 
         // Clear bounding boxes on detection canvas

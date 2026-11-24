@@ -204,6 +204,7 @@ class JaringanFaceNet(nn.Module):
 
         # Merangkum konteks global 1x1 lalu menggabungkan fitur landmark 3x3 (576-D) + GDConv (512-D) + Global (512-D)
         self.perata_rata_global = nn.AdaptiveAvgPool2d((1, 1))
+        self.dropout_spasial_2d = nn.Dropout2d(p=0.12)
         self.lapisan_dropout = nn.Dropout(p=peluang_dropout)
         self.proyeksi_fitur_gabungan = nn.Linear(576 + 512 + 512, 768, bias=False)
         self.normalisasi_batch_proyeksi = nn.BatchNorm1d(768, eps=0.001, momentum=0.1)
@@ -236,12 +237,14 @@ class JaringanFaceNet(nn.Module):
         peta_fitur = self.tahap_2_fitur_40x40(peta_fitur)
         peta_fitur = self.tahap_3_fitur_20x20(peta_fitur)
         peta_10x10 = self.tahap_4_fitur_10x10(peta_fitur)
-        peta_5x5 = self.tahap_5_fitur_5x5(peta_10x10)
+        peta_10x10_reg = self.dropout_spasial_2d(peta_10x10)
+        peta_5x5 = self.tahap_5_fitur_5x5(peta_10x10_reg)
+        peta_5x5_reg = self.dropout_spasial_2d(peta_5x5)
 
         # Mengambil deskriptor landmark regional 3x3 (576-D), deskriptor spasial GDConv 5x5 (512-D), dan global (512-D)
-        fitur_landmark_3x3 = torch.flatten(self.reduksi_landmark_3x3(self.pool_landmark_3x3(peta_10x10)), 1)
-        fitur_gdconv_5x5 = torch.flatten(self.konvolusi_spasial_5x5(self.pool_spasial_5x5(peta_5x5)), 1)
-        fitur_global_1x1 = torch.flatten(self.perata_rata_global(peta_5x5), 1)
+        fitur_landmark_3x3 = torch.flatten(self.reduksi_landmark_3x3(self.pool_landmark_3x3(peta_10x10_reg)), 1) * 0.55
+        fitur_gdconv_5x5 = torch.flatten(self.konvolusi_spasial_5x5(self.pool_spasial_5x5(peta_5x5_reg)), 1)
+        fitur_global_1x1 = torch.flatten(self.perata_rata_global(peta_5x5_reg), 1)
 
         vektor_gabungan = torch.cat([fitur_landmark_3x3, fitur_gdconv_5x5, fitur_global_1x1], dim=1)
         vektor_gabungan = self.lapisan_dropout(vektor_gabungan)

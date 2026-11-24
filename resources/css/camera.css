@@ -22,6 +22,8 @@
 .camera-page-container {
     width: 100%;
     max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     margin: 0;
     padding: 0;
     display: flex;
@@ -35,6 +37,8 @@
    1. PAGE HEADER
    -------------------------------------------------------------------------- */
 .camera-page-header {
+    width: 100%;
+    box-sizing: border-box;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -108,6 +112,9 @@
 
 /* Main 80/20 Grid */
 .camera-grid {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     display: grid;
     grid-template-columns: minmax(0, 4.2fr) minmax(240px, 1.2fr);
     gap: 12px;
@@ -125,7 +132,10 @@
     border: 1px solid var(--border-color);
     border-radius: 12px;
     padding: 10px;
+    width: 100%;
+    min-width: 0;
     min-height: 0;
+    box-sizing: border-box;
     flex: 1;
 }
 
@@ -444,7 +454,10 @@
     border-radius: 12px;
     padding: 10px 12px;
     gap: 8px;
+    width: 100%;
+    min-width: 0;
     min-height: 0;
+    box-sizing: border-box;
     overflow: hidden;
 }
 
@@ -651,49 +664,58 @@
         height: auto;
         min-height: 0;
         overflow: visible;
-        gap: 8px;
+        gap: 10px;
     }
 
     .camera-page-header {
         flex-wrap: wrap;
         gap: 8px;
-        padding-bottom: 6px;
+        padding-bottom: 8px;
     }
 
     .camera-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
+        width: 100%;
         height: auto;
+        min-height: 0;
         overflow: visible;
         gap: 10px;
     }
 
     .viewfinder-card {
-        padding: 4px;
-        border-radius: 10px;
-        margin-left: -6px;
-        margin-right: -6px;
-        width: calc(100% + 12px);
+        flex: none;
+        width: 100%;
+        margin: 0;
+        padding: 8px;
+        border-radius: 12px;
+        box-sizing: border-box;
     }
 
     .viewfinder-container {
+        flex: none;
         width: 100%;
+        height: auto;
+        min-height: 220px;
+        max-height: 48vh;
         aspect-ratio: 4 / 3;
-        min-height: 54vh;
     }
 
     .detected-panel {
-        max-height: 300px;
+        width: 100%;
+        max-height: 280px;
+        box-sizing: border-box;
     }
 }
 
 @media (max-width: 425px) {
     .viewfinder-card {
-        padding: 4px;
+        padding: 6px;
     }
 
     .viewfinder-container {
+        min-height: 200px;
+        max-height: 44vh;
         aspect-ratio: 4 / 3;
-        min-height: 52vh;
     }
 
     .page-title {
@@ -709,15 +731,22 @@
 
 @media (max-width: 375px) {
     .viewfinder-container {
+        min-height: 190px;
+        max-height: 42vh;
         aspect-ratio: 4 / 3;
-        min-height: 50vh;
+    }
+
+    .btn-control {
+        padding: 6px 10px;
+        font-size: 12px;
     }
 }
 
 @media (max-width: 320px) {
     .viewfinder-container {
+        min-height: 175px;
+        max-height: 40vh;
         aspect-ratio: 4 / 3;
-        min-height: 46vh;
     }
 
     .page-title {
@@ -725,6 +754,18 @@
     }
 
     .viewfinder-card {
-        padding: 4px;
+        padding: 6px;
     }
+}
+
+/* Mode ringan khusus perangkat HP untuk menghilangkan beban blur compositor GPU di atas video live */
+.camera-page-container.mobile-camera-mode .video-state-pill,
+.camera-page-container.mobile-camera-mode .pause-action-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+}
+
+.camera-page-container.mobile-camera-mode .detected-face-card {
+    transition: none;
 }

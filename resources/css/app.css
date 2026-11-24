@@ -35,12 +35,14 @@ body {
    ========================================== */
 .app-container {
     width: 100%;
+    max-width: 100%;
     margin: 0 auto;
     padding: 12px 24px 14px;
     box-sizing: border-box;
     min-height: 100vh;
     display: flex;
     flex-direction: column;
+    overflow-x: clip;
 }
 
 .main-content {
@@ -48,9 +50,13 @@ body {
     display: flex;
     flex-direction: column;
     width: 100%;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .app-header {
+    width: 100%;
+    box-sizing: border-box;
     display: flex;
     justify-content: space-between;
     align-items: center;

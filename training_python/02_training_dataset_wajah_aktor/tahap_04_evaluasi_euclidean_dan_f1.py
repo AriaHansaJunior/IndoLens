@@ -18,12 +18,13 @@ for path_tambahan in [FOLDER_ROOT, FOLDER_TRAINING_PYTHON, FOLDER_SUBMODUL_INI, 
 import konfigurasi_training as konfig
 from facenet.embedding_generator import (
     muat_model_hasil_training_facenet,
-    ekstrak_vektor_embedding_wajah,
+    ekstrak_embedding_wajah_tahan_tolehan,
 )
 from recognition.euclidean_distance import hitung_jarak_euclidean
 from recognition.embedding_matcher import (
     muat_semua_database_embedding_aktor,
     cari_kecocokan_aktor_terdekat,
+    bentuk_centroid_tahan_outlier,
 )
 from recognition.threshold import format_nama_tampilan_aktor
 from evaluation.confusion_matrix import (
@@ -40,38 +41,50 @@ def hitung_distribusi_jarak_intra_dan_inter_kelas(
 ) -> dict:
     """
     Menghitung statistik jarak Euclidean intra-class (pasangan wajah dari aktor yang sama)
-    dan inter-class (pasangan wajah antar-aktor berbeda atau terhadap wajah orang random).
+    dan inter-class (pasangan wajah antar-aktor berbeda atau terhadap wajah orang random) secara tervektorisasi.
     """
-    jarak_intra_kelas: list[float] = []
-    jarak_inter_kelas: list[float] = []
+    jarak_intra_blok: list[np.ndarray] = []
+    jarak_inter_blok: list[np.ndarray] = []
 
     daftar_slug = sorted(kamus_embedding_referensi.keys())
+    matriks_per_aktor = {
+        slug: np.stack([np.asarray(it["embedding"], dtype=np.float32).flatten() for it in kamus_embedding_referensi[slug]], axis=0)
+        for slug in daftar_slug
+        if kamus_embedding_referensi[slug]
+    }
+    matriks_random = (
+        np.stack([np.asarray(v, dtype=np.float32).flatten() for v in daftar_vektor_orang_random], axis=0)
+        if daftar_vektor_orang_random
+        else None
+    )
+
+    def jarak_antar_matriks(mat_a: np.ndarray, mat_b: np.ndarray) -> np.ndarray:
+        dot = np.clip(mat_a @ mat_b.T, -1.0, 1.0)
+        return np.sqrt(np.maximum(0.0, 2.0 - (2.0 * dot))).astype(np.float32)
+
     for idx_a, slug_a in enumerate(daftar_slug):
-        koleksi_a = kamus_embedding_referensi[slug_a]
-        for i in range(len(koleksi_a)):
-            for j in range(i + 1, len(koleksi_a)):
-                jarak_intra_kelas.append(
-                    hitung_jarak_euclidean(koleksi_a[i]["embedding"], koleksi_a[j]["embedding"])
-                )
+        mat_a = matriks_per_aktor.get(slug_a)
+        if mat_a is None:
+            continue
+        if len(mat_a) >= 2:
+            dist_aa = jarak_antar_matriks(mat_a, mat_a)
+            indeks_atas = np.triu_indices(len(mat_a), k=1)
+            jarak_intra_blok.append(dist_aa[indeks_atas])
 
         for slug_b in daftar_slug[idx_a + 1 :]:
-            koleksi_b = kamus_embedding_referensi[slug_b]
-            for item_a in koleksi_a:
-                for item_b in koleksi_b:
-                    jarak_inter_kelas.append(
-                        hitung_jarak_euclidean(item_a["embedding"], item_b["embedding"])
-                    )
+            mat_b = matriks_per_aktor.get(slug_b)
+            if mat_b is not None:
+                jarak_inter_blok.append(jarak_antar_matriks(mat_a, mat_b).ravel())
 
-        for item_a in koleksi_a:
-            for vek_rand in daftar_vektor_orang_random:
-                jarak_inter_kelas.append(hitung_jarak_euclidean(item_a["embedding"], vek_rand))
+        if matriks_random is not None and len(matriks_random) > 0:
+            jarak_inter_blok.append(jarak_antar_matriks(mat_a, matriks_random).ravel())
 
-    def rangkum_array_jarak(daftar_nilai: list[float]) -> dict:
-        if not daftar_nilai:
+    def rangkum_blok_jarak(daftar_blok: list[np.ndarray]) -> dict:
+        if not daftar_blok:
             return {"jumlah_pasangan": 0, "rata_rata": 0.0, "std": 0.0, "minimum": 0.0, "maksimum": 0.0}
-        arr = np.asarray(daftar_nilai, dtype=np.float32)
+        arr = np.concatenate(daftar_blok, axis=0)
         return {
-            "jumlah_pasangan": len(daftar_nilai),
+            "jumlah_pasangan": int(arr.size),
             "rata_rata": round(float(np.mean(arr)), 4),
             "std": round(float(np.std(arr)), 4),
             "minimum": round(float(np.min(arr)), 4),
@@ -79,8 +92,8 @@ def hitung_distribusi_jarak_intra_dan_inter_kelas(
         }
 
     return {
-        "statistik_jarak_intra_kelas": rangkum_array_jarak(jarak_intra_kelas),
-        "statistik_jarak_inter_kelas": rangkum_array_jarak(jarak_inter_kelas),
+        "statistik_jarak_intra_kelas": rangkum_blok_jarak(jarak_intra_blok),
+        "statistik_jarak_inter_kelas": rangkum_blok_jarak(jarak_inter_blok),
     }
 
 
@@ -132,7 +145,8 @@ def kumpulkan_sampel_uji_evaluasi(
             if not path_npy.exists():
                 continue
             tensor_norm = np.load(str(path_npy)).astype(np.float32)
-            vektor_uji = ekstrak_vektor_embedding_wajah(
+            # Memakai ekstraksi tahan-tolehan (asli + flip) agar kalibrasi identik 1:1 dengan inferensi kamera web
+            vektor_uji = ekstrak_embedding_wajah_tahan_tolehan(
                 tensor_norm,
                 model_facenet_aktif=model_facenet_aktif,
                 sudah_ternormalisasi=True,
@@ -153,7 +167,7 @@ def kumpulkan_sampel_uji_evaluasi(
         if not path_npy_rand.exists():
             continue
         tensor_rand = np.load(str(path_npy_rand)).astype(np.float32)
-        vektor_rand = ekstrak_vektor_embedding_wajah(
+        vektor_rand = ekstrak_embedding_wajah_tahan_tolehan(
             tensor_rand,
             model_facenet_aktif=model_facenet_aktif,
             sudah_ternormalisasi=True,
@@ -220,39 +234,111 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     )
     kesehatan_dimensi = hitung_kesehatan_dimensi_embedding(kamus_embedding_referensi)
 
+    # Menghitung skor kandidat terbaik & kedua satu kali per sampel (LOIO bebas leakage), lalu menyapu 20 threshold dengan cepat
+    cache_pencocokan_sampel: list[dict] = []
+    daftar_slug_ref = sorted(kamus_embedding_referensi.keys())
+    nama_tampilan_per_slug = {}
+    matriks_ref_per_slug = {}
+    nama_file_per_slug = {}
+    centroid_penuh_per_slug = {}
+
+    for slug_ref in daftar_slug_ref:
+        items_ref = kamus_embedding_referensi[slug_ref]
+        if not items_ref:
+            continue
+        nama_tampilan_per_slug[slug_ref] = format_nama_tampilan_aktor(
+            items_ref[0].get("full_name") or slug_ref
+        )
+        vecs_ref = [np.asarray(it["embedding"], dtype=np.float32).flatten() for it in items_ref]
+        matriks_ref_per_slug[slug_ref] = np.stack(vecs_ref, axis=0)
+        nama_file_per_slug[slug_ref] = [str(it.get("file", "")) for it in items_ref]
+        centroid_penuh_per_slug[slug_ref] = bentuk_centroid_tahan_outlier(vecs_ref)
+
+    for sampel in daftar_sampel_evaluasi:
+        vektor_uji = np.asarray(sampel["vektor_embedding"], dtype=np.float32).flatten()
+        file_dikecualikan = sampel.get("nama_file_npy")
+        skor_aktor_sampel: list[tuple[float, str]] = []
+
+        for slug_ref, mat_ref in matriks_ref_per_slug.items():
+            daftar_nama_file = nama_file_per_slug[slug_ref]
+            if file_dikecualikan and file_dikecualikan in daftar_nama_file:
+                indeks_valid = [idx for idx, fn in enumerate(daftar_nama_file) if fn != file_dikecualikan]
+                if not indeks_valid:
+                    continue
+                mat_efektif = mat_ref[indeks_valid]
+                centroid_efektif = (
+                    mat_efektif[0]
+                    if len(mat_efektif) == 1
+                    else bentuk_centroid_tahan_outlier([mat_efektif[i] for i in range(len(mat_efektif))])
+                )
+            else:
+                mat_efektif = mat_ref
+                centroid_efektif = centroid_penuh_per_slug[slug_ref]
+
+            jarak_individu = np.linalg.norm(mat_efektif - vektor_uji[None, :], axis=1)
+            if len(mat_efektif) == 1:
+                skor_gabungan = float(jarak_individu[0])
+            else:
+                jarak_centroid = float(np.linalg.norm(vektor_uji - centroid_efektif))
+                k_efektif = min(3, len(jarak_individu))
+                jarak_topk = float(np.mean(np.partition(jarak_individu, k_efektif - 1)[:k_efektif]))
+                skor_gabungan = (0.35 * jarak_centroid) + (0.65 * jarak_topk)
+
+            skor_aktor_sampel.append((skor_gabungan, slug_ref))
+
+        skor_aktor_sampel.sort(key=lambda item: item[0])
+        if skor_aktor_sampel:
+            jarak_min, slug_terbaik = skor_aktor_sampel[0]
+            nama_terbaik = nama_tampilan_per_slug[slug_terbaik]
+            jarak_kedua = skor_aktor_sampel[1][0] if len(skor_aktor_sampel) >= 2 else float("inf")
+        else:
+            jarak_min, nama_terbaik, jarak_kedua = float("inf"), "Tidak Dikenali", float("inf")
+
+        cache_pencocokan_sampel.append(
+            {
+                "label_sebenarnya": sampel["label_sebenarnya"],
+                "nama_terbaik": nama_terbaik,
+                "jarak_min": jarak_min,
+                "jarak_kedua": jarak_kedua,
+            }
+        )
+
+    def prediksi_dari_cache(ambang_batas: float, selisih_margin: float = 0.04) -> tuple[list[str], list[str]]:
+        asli_list = []
+        pred_list = []
+        for item_cache in cache_pencocokan_sampel:
+            lolos = item_cache["jarak_min"] <= float(ambang_batas)
+            if lolos and item_cache["jarak_kedua"] != float("inf") and selisih_margin > 0.0:
+                if (item_cache["jarak_kedua"] - item_cache["jarak_min"]) < float(selisih_margin):
+                    lolos = False
+            asli_list.append(item_cache["label_sebenarnya"])
+            pred_list.append(item_cache["nama_terbaik"] if lolos else "Tidak Dikenali")
+        return asli_list, pred_list
+
     # Menguji rentang threshold lebih luas (0.20 s/d 1.15) dengan evaluasi Leave-One-Image-Out bebas leakage
+    total_sampel_unknown_asli = sum(
+        1 for item_c in cache_pencocokan_sampel if item_c["label_sebenarnya"] == "Tidak Dikenali"
+    )
     kandidat_threshold = [round(0.20 + (i * 0.05), 2) for i in range(20)]
     tabel_uji_threshold: list[dict] = []
+    kandidat_terbaik_aman_ketat: dict | None = None
     kandidat_terbaik_aman: dict | None = None
     kandidat_terbaik_seimbang: dict | None = None
 
     for ambang_uji in kandidat_threshold:
-        label_asli_uji = []
-        label_prediksi_uji = []
-
-        for sampel in daftar_sampel_evaluasi:
-            file_dikecualikan = {sampel["nama_file_npy"]} if sampel.get("nama_file_npy") else None
-            hasil_cocok = cari_kecocokan_aktor_terdekat(
-                sampel["vektor_embedding"],
-                kamus_embedding_referensi,
-                batas_ambang_jarak=ambang_uji,
-                kecualikan_file_npy=file_dikecualikan,
-            )
-            label_asli_uji.append(sampel["label_sebenarnya"])
-            label_prediksi_uji.append(hasil_cocok["actor"])
+        label_asli_uji, label_prediksi_uji = prediksi_dari_cache(ambang_uji)
 
         metrik_uji = hitung_seluruh_metrik_evaluasi(
             label_asli_uji,
             label_prediksi_uji,
             label_unknown="Tidak Dikenali",
         )
-        total_negatif_uji = metrik_uji["true_negatives"] + metrik_uji["false_positives"]
         specificity_unknown = (
-            round(metrik_uji["true_negatives"] / total_negatif_uji, 4)
-            if total_negatif_uji > 0
+            round(metrik_uji["true_negatives"] / total_sampel_unknown_asli, 4)
+            if total_sampel_unknown_asli > 0
             else 1.0
         )
-        skor_seimbang = round((0.50 * metrik_uji["f1_score"]) + (0.50 * specificity_unknown), 4)
+        skor_seimbang = round((0.65 * metrik_uji["f1_score"]) + (0.35 * specificity_unknown), 4)
 
         baris_threshold = {
             "batas_ambang_jarak": ambang_uji,
@@ -262,8 +348,18 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
         }
         tabel_uji_threshold.append(baris_threshold)
 
-        # Memprioritaskan threshold ketat (<= 0.55) dengan penolakan Unknown >= 97% agar kamera web bebas false positive
-        if specificity_unknown >= 0.97 and ambang_uji <= 0.55:
+        # Memprioritaskan threshold (0.50 s/d 0.75) dengan penolakan Unknown >= 99.0% dan recall memadai (>= 70%)
+        if specificity_unknown >= 0.990 and 0.50 <= ambang_uji <= 0.75 and metrik_uji["recall"] >= 0.70:
+            if kandidat_terbaik_aman_ketat is None or (
+                baris_threshold["skor_seimbang"] > kandidat_terbaik_aman_ketat["skor_seimbang"] + 1e-4
+            ) or (
+                abs(baris_threshold["skor_seimbang"] - kandidat_terbaik_aman_ketat["skor_seimbang"]) <= 1e-4
+                and baris_threshold["batas_ambang_jarak"] < kandidat_terbaik_aman_ketat["batas_ambang_jarak"]
+            ):
+                kandidat_terbaik_aman_ketat = baris_threshold
+
+        # Cadangan konservatif (0.45 s/d 0.75) apabila tingkat penolakan Unknown >= 98.0%
+        if specificity_unknown >= 0.980 and 0.45 <= ambang_uji <= 0.75:
             if kandidat_terbaik_aman is None or (
                 baris_threshold["skor_seimbang"] > kandidat_terbaik_aman["skor_seimbang"] + 1e-4
             ) or (
@@ -280,32 +376,20 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
         ):
             kandidat_terbaik_seimbang = baris_threshold
 
-    baris_terpilih = kandidat_terbaik_aman or kandidat_terbaik_seimbang
+    baris_terpilih = kandidat_terbaik_aman_ketat or kandidat_terbaik_aman or kandidat_terbaik_seimbang
     threshold_optimal = float(baris_terpilih["batas_ambang_jarak"]) if baris_terpilih else konfig.BATAS_AMBANG_JARAK_AWAL
 
     # Menghitung prediksi akhir dan Confusion Matrix menggunakan threshold_optimal (Leave-One-Image-Out)
-    daftar_label_asli_final = []
-    daftar_label_prediksi_final = []
-    for sampel in daftar_sampel_evaluasi:
-        file_dikecualikan = {sampel["nama_file_npy"]} if sampel.get("nama_file_npy") else None
-        hasil_final = cari_kecocokan_aktor_terdekat(
-            sampel["vektor_embedding"],
-            kamus_embedding_referensi,
-            batas_ambang_jarak=threshold_optimal,
-            kecualikan_file_npy=file_dikecualikan,
-        )
-        daftar_label_asli_final.append(sampel["label_sebenarnya"])
-        daftar_label_prediksi_final.append(hasil_final["actor"])
+    daftar_label_asli_final, daftar_label_prediksi_final = prediksi_dari_cache(threshold_optimal)
 
     metrik_final = hitung_seluruh_metrik_evaluasi(
         daftar_label_asli_final,
         daftar_label_prediksi_final,
         label_unknown="Tidak Dikenali",
     )
-    total_negatif_final = metrik_final["true_negatives"] + metrik_final["false_positives"]
     metrik_final["specificity_unknown"] = (
-        round(metrik_final["true_negatives"] / total_negatif_final, 4)
-        if total_negatif_final > 0
+        round(metrik_final["true_negatives"] / total_sampel_unknown_asli, 4)
+        if total_sampel_unknown_asli > 0
         else 1.0
     )
     matriks_konfusi, daftar_kelas_urut = bangun_matriks_konfusi(

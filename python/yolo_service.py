@@ -29,6 +29,7 @@ from config.config import (
     FILE_BOBOT_HASIL_TRAINING_FACENET,
     BATAS_CONFIDENCE_DETEKSI_YOLO,
     BATAS_AMBANG_JARAK_EUCLIDEAN,
+    RASIO_MARGIN_CROP_WAJAH,
 )
 from config.dataset import DIMENSI_EMBEDDING_FACENET
 from yolo.detector import (
@@ -39,6 +40,7 @@ from yolo.detector import (
 from facenet.embedding_generator import (
     muat_model_hasil_training_facenet,
     ekstrak_vektor_embedding_wajah,
+    ekstrak_embedding_wajah_tahan_tolehan as ekstrak_embedding_tahan_tolehan_batched,
     pilih_perangkat_komputasi_facenet,
 )
 from recognition.embedding_matcher import (
@@ -47,10 +49,12 @@ from recognition.embedding_matcher import (
     cari_kecocokan_aktor_terdekat,
 )
 
-# Menyimpan instance model hasil training dan database embedding referensi di memori
+# Menyimpan instance model hasil training, waktu modifikasi file, dan database embedding referensi di memori
 MODEL_YOLO_AKTIF = None
 MODEL_FACENET_AKTIF = None
 KAMUS_EMBEDDING_AKTOR_AKTIF: dict = {}
+_MTIME_BOBOT_FACENET: float = 0.0
+_MTIME_MANIFEST_EMBEDDING: float = 0.0
 
 PATH_MANIFEST_EMBEDDING = BASE_DIR / "embeddings" / "manifest.json"
 PATH_LAPORAN_KALIBRASI_THRESHOLD = (
@@ -83,7 +87,7 @@ def pastikan_model_hasil_training_siap() -> tuple[bool, str]:
     Memeriksa dan memuat bobot hasil_training_yolov8_wajah.pt serta hasil_training_facenet_aktor.pth
     ke memori GPU RTX 4060 apabila file bobot hasil pelatihan dari Jupyter Notebook sudah tersedia.
     """
-    global MODEL_YOLO_AKTIF, MODEL_FACENET_AKTIF
+    global MODEL_YOLO_AKTIF, MODEL_FACENET_AKTIF, KAMUS_EMBEDDING_AKTOR_AKTIF, _MTIME_BOBOT_FACENET, _MTIME_MANIFEST_EMBEDDING
 
     if not FILE_BOBOT_HASIL_TRAINING_YOLO.exists():
         return (
@@ -102,8 +106,18 @@ def pastikan_model_hasil_training_siap() -> tuple[bool, str]:
     try:
         if MODEL_YOLO_AKTIF is None:
             MODEL_YOLO_AKTIF = muat_model_hasil_training_yolo(FILE_BOBOT_HASIL_TRAINING_YOLO)
-        if MODEL_FACENET_AKTIF is None:
+
+        mtime_fn_baru = FILE_BOBOT_HASIL_TRAINING_FACENET.stat().st_mtime
+        if MODEL_FACENET_AKTIF is None or abs(mtime_fn_baru - _MTIME_BOBOT_FACENET) > 1e-3:
             MODEL_FACENET_AKTIF = muat_model_hasil_training_facenet(FILE_BOBOT_HASIL_TRAINING_FACENET)
+            _MTIME_BOBOT_FACENET = mtime_fn_baru
+
+        if PATH_MANIFEST_EMBEDDING.exists():
+            mtime_man_baru = PATH_MANIFEST_EMBEDDING.stat().st_mtime
+            if not KAMUS_EMBEDDING_AKTOR_AKTIF or abs(mtime_man_baru - _MTIME_MANIFEST_EMBEDDING) > 1e-3:
+                KAMUS_EMBEDDING_AKTOR_AKTIF = muat_semua_database_embedding_aktor(BASE_DIR / "embeddings")
+                _MTIME_MANIFEST_EMBEDDING = mtime_man_baru
+
         return True, "Model YOLOv8 dan FaceNet aktif di GPU."
     except Exception as galat_muat:
         return False, f"Gagal memuat bobot model: {galat_muat}"
@@ -111,24 +125,13 @@ def pastikan_model_hasil_training_siap() -> tuple[bool, str]:
 
 def ekstrak_embedding_wajah_tahan_tolehan(potongan_wajah_bgr: np.ndarray) -> np.ndarray:
     """
-    Mengekstrak vektor embedding 512-D dari potongan wajah asli dan bayangan cermin horizontalnya (flip),
-    lalu menggabungkan dan menormalisasi L2 keduanya agar pengenalan aktor tetap akurat saat wajah agak menoleh.
+    Mendelegasikan ekstraksi vektor embedding 512-D gabungan pandangan asli dan cermin horizontal (flip)
+    dalam satu batch GPU melalui facenet/embedding_generator.py agar selaras penuh dengan Tahap 03 & Tahap 04.
     """
-    vektor_asli = ekstrak_vektor_embedding_wajah(
+    return ekstrak_embedding_tahan_tolehan_batched(
         potongan_wajah_bgr,
         model_facenet_aktif=MODEL_FACENET_AKTIF,
     )
-    potongan_cermin = cv2.flip(potongan_wajah_bgr, 1)
-    vektor_cermin = ekstrak_vektor_embedding_wajah(
-        potongan_cermin,
-        model_facenet_aktif=MODEL_FACENET_AKTIF,
-    )
-
-    vektor_gabungan = vektor_asli + vektor_cermin
-    norma_gabungan = float(np.linalg.norm(vektor_gabungan))
-    if norma_gabungan > 0.0:
-        return (vektor_gabungan / norma_gabungan).astype(np.float32)
-    return vektor_asli
 
 
 @asynccontextmanager
@@ -342,7 +345,7 @@ async def sinkronkan_embedding_aktor_endpoint(request: Request):
             daftar_tidak_ditemukan.append(id_gambar)
             continue
 
-        deteksi_wajah = prediksi_wajah_pada_frame(gambar_bgr, rasio_margin_crop=0.04)
+        deteksi_wajah = prediksi_wajah_pada_frame(gambar_bgr, rasio_margin_crop=RASIO_MARGIN_CROP_WAJAH)
         if not deteksi_wajah:
             daftar_tanpa_wajah.append(id_gambar)
             continue
@@ -557,7 +560,7 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
     batas_ambang_aktif = ambil_batas_ambang_jarak_aktif()
 
     waktu_mulai_yolo = time.perf_counter()
-    daftar_deteksi_yolo = prediksi_wajah_pada_frame(gambar_bgr, rasio_margin_crop=0.04)
+    daftar_deteksi_yolo = prediksi_wajah_pada_frame(gambar_bgr, rasio_margin_crop=RASIO_MARGIN_CROP_WAJAH)
     durasi_yolo_ms = round((time.perf_counter() - waktu_mulai_yolo) * 1000, 2)
 
     daftar_wajah_keluaran = []
@@ -630,4 +633,4 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8002, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=8002, log_level="warning", timeout_keep_alive=65)

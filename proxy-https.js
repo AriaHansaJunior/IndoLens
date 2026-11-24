@@ -250,14 +250,14 @@ function ensureYoloService() {
 
 const yoloHttpAgent = new http.Agent({
     keepAlive: true,
-    keepAliveMsecs: 10000,
+    keepAliveMsecs: 15000,
     maxSockets: 30,
     maxFreeSockets: 10,
-    timeout: 30000,
+    timeout: 65000,
 });
 
 /**
- * Proxy request to internal Python YOLO Face Detection micro-service (Session 3 & 7)
+ * Meneruskan permintaan deteksi wajah ke micro-service Python YOLO dengan penanganan timeout dan socket tertutup
  */
 function proxyToYolo(req, res) {
     const targetPath = req.url.replace(/^\/api\/yolo/, '') || '/';
@@ -279,8 +279,18 @@ function proxyToYolo(req, res) {
     };
 
     const proxyReq = http.request(options, (proxyRes) => {
-        res.writeHead(proxyRes.statusCode, proxyRes.headers);
+        if (!res.headersSent) {
+            res.writeHead(proxyRes.statusCode, proxyRes.headers);
+        }
         proxyRes.pipe(res, { end: true });
+    });
+
+    proxyReq.setTimeout(8000, () => {
+        proxyReq.destroy(new Error('YOLO upstream timeout after 8000ms'));
+    });
+
+    req.on('aborted', () => {
+        proxyReq.destroy();
     });
 
     proxyReq.on('error', (err) => {
@@ -292,9 +302,11 @@ function proxyToYolo(req, res) {
             } else {
                 res.writeHead(502, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ status: 'error', message: 'YOLO service is not reachable on port ' + YOLO_PORT }));
-                // Attempt to revive if offline
+                // Mencoba menyalakan ulang layanan YOLO apabila port internal sedang mati
                 ensureYoloService();
             }
+        } else if (!res.writableEnded) {
+            res.end();
         }
     });
 

@@ -32,11 +32,13 @@ from facenet.arsitektur_facenet_manual import (
 )
 from facenet.embedding_generator import (
     ekstrak_vektor_embedding_wajah,
+    ekstrak_embedding_wajah_tahan_tolehan,
     simpan_vektor_embedding_ke_npy,
 )
 from recognition.euclidean_distance import hitung_jarak_euclidean
 from recognition.embedding_matcher import (
     muat_semua_database_embedding_aktor,
+    hitung_jarak_gabungan_per_aktor,
     cari_kecocokan_aktor_terdekat,
 )
 from evaluation.confusion_matrix import bangun_matriks_konfusi
@@ -153,6 +155,82 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertAlmostEqual(metrik["precision"], 1.0, places=4)
         self.assertAlmostEqual(metrik["recall"], 0.5, places=4)
         self.assertAlmostEqual(metrik["f1_score"], 0.6667, places=4)
+
+    def test_05_letterbox_rasio_tahan_tolehan_dan_outlier_centroid(self):
+        """Memastikan padding aspek 1:1, embedding tahan-tolehan 512-D, dan penyaring outlier bekerja konsisten."""
+        # Membuat crop persegi panjang vertikal (60x100) dengan latar netral dan kotak wajah tengah
+        crop_persegi_panjang = np.full((100, 60, 3), 200, dtype=np.uint8)
+        crop_persegi_panjang[25:75, 10:50] = [90, 60, 40]
+        wajah_letterbox = ubah_ukuran_piksel_wajah(crop_persegi_panjang)
+        self.assertEqual(wajah_letterbox.shape, (160, 160, 3))
+
+        jaringan = JaringanFaceNet(dimensi_embedding=512)
+        jaringan.eval()
+        vektor_tahan_tolehan = ekstrak_embedding_wajah_tahan_tolehan(wajah_letterbox, model_facenet_aktif=jaringan)
+        self.assertEqual(vektor_tahan_tolehan.shape, (512,))
+        self.assertAlmostEqual(float(np.linalg.norm(vektor_tahan_tolehan)), 1.0, places=4)
+
+        # Memastikan satu outlier ekstrem di daftar referensi tidak menggeser centroid aktor secara berlebihan
+        vektor_normal = np.zeros(512, dtype=np.float32)
+        vektor_normal[0] = 1.0
+        vektor_outlier = np.zeros(512, dtype=np.float32)
+        vektor_outlier[1] = 1.0
+        daftar_ref = [{"file": f"{i}.npy", "embedding": vektor_normal.copy()} for i in range(6)]
+        daftar_ref.append({"file": "outlier.npy", "embedding": vektor_outlier})
+
+        skor_dekat = hitung_jarak_gabungan_per_aktor(vektor_normal, daftar_ref, jumlah_topk=3)
+        self.assertIsNotNone(skor_dekat)
+        self.assertLess(skor_dekat, 0.05)
+
+    def test_06_dedup_visual_dan_loss_dekorasi_uniformitas(self):
+        """Memastikan deduplikasi visual serta penalti dekorasi dimensi & uniformitas hypersphere valid."""
+        import importlib.util
+
+        folder_tahap2 = FOLDER_TRAINING / "02_training_dataset_wajah_aktor"
+        if str(folder_tahap2) not in sys.path:
+            sys.path.insert(0, str(folder_tahap2))
+
+        spec_t1 = importlib.util.spec_from_file_location(
+            "tahap_01_uji",
+            folder_tahap2 / "tahap_01_crop_dan_preprocess_wajah.py",
+        )
+        modul_t1 = importlib.util.module_from_spec(spec_t1)
+        spec_t1.loader.exec_module(modul_t1)
+
+        spec_t2 = importlib.util.spec_from_file_location(
+            "tahap_02_uji",
+            folder_tahap2 / "tahap_02_training_facenet_triplet.py",
+        )
+        modul_t2 = importlib.util.module_from_spec(spec_t2)
+        spec_t2.loader.exec_module(modul_t2)
+
+        rng = np.random.default_rng(7)
+        gambar_satu = rng.integers(30, 220, (160, 160, 3), dtype=np.uint8)
+        gambar_mirip = np.clip(gambar_satu.astype(np.int16) + 3, 0, 255).astype(np.uint8)
+        gambar_beda = rng.integers(0, 255, (160, 160, 3), dtype=np.uint8)
+
+        sidik_1 = modul_t1.hitung_sidik_visual_wajah(gambar_satu)
+        sidik_mirip = modul_t1.hitung_sidik_visual_wajah(gambar_mirip)
+        sidik_beda = modul_t1.hitung_sidik_visual_wajah(gambar_beda)
+
+        self.assertTrue(modul_t1.apakah_duplikat_visual(sidik_mirip, [sidik_1]))
+        self.assertFalse(modul_t1.apakah_duplikat_visual(sidik_beda, [sidik_1]))
+
+        batch_vektor = torch.nn.functional.normalize(torch.randn(16, 512, requires_grad=True), p=2, dim=1)
+        batch_label = torch.tensor([0, 0, 1, 1, 2, 2, 1000, 1000, 1001, 1001, 1002, 1002, 1003, 1003, 1004, 1004])
+        loss_dekorasi = modul_t2.hitung_penalti_dekorasi_dimensi(batch_vektor)
+        loss_uniform = modul_t2.hitung_loss_uniformitas_hypersphere(batch_vektor, batch_label)
+        loss_gabungan = loss_dekorasi + loss_uniform
+        loss_gabungan.backward()
+
+        self.assertTrue(torch.isfinite(loss_gabungan).item())
+        self.assertGreater(float(loss_dekorasi.item()), 0.0)
+
+        # Memastikan augmentasi batch GPU menjaga dimensi dan statistik nol-rata-rata
+        batch_tensor = torch.randn(4, 3, 160, 160)
+        batch_aug = modul_t2.augmentasi_tensor_wajah_realtime(batch_tensor)
+        self.assertEqual(tuple(batch_aug.shape), (4, 3, 160, 160))
+        self.assertLess(float(torch.abs(batch_aug.mean()).item()), 1e-4)
 
 
 if __name__ == "__main__":

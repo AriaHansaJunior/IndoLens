@@ -11,15 +11,9 @@ def ubah_ukuran_piksel_wajah(
     ukuran_target: tuple[int, int] = UKURAN_RESOLUSI_WAJAH_FACENET,
 ) -> np.ndarray:
     """
-    Mengubah ukuran potongan gambar wajah menjadi resolusi standar 160x160 piksel.
-    Alasan pemilihan resolusi 160x160 piksel:
-    1. Geometri area kotak wajah manusia (dahi ke dagu, telinga kiri ke kanan) memiliki rasio aspek mendekati 1:1.
-    2. Pada jaringan CNN FaceNet dengan 5 tahap reduksi spasial (stride 2 / pooling):
-       160x160 -> 80x80 -> 40x40 -> 20x20 -> 10x10 -> 5x5.
-       Peta fitur akhir berukuran 5x5 menjaga tata letak spasial mata, hidung, dan mulut secara optimal
-       sebelum dirangkum oleh Global Average Pooling menjadi vektor 512-D.
-    3. Menyeimbangkan ketajaman tekstur biometrik wajah (tidak pecah seperti 64x64)
-       dengan kecepatan komputasi real-time di GPU (tidak seberat 224x224 atau 512x512).
+    Mengubah ukuran potongan gambar wajah menjadi resolusi standar 160x160 piksel sambil menjaga rasio aspek asli
+    menggunakan bantalan tepi simetris (letterbox padding) agar wajah miring/profil tidak terdistorsi gepeng.
+    Hasil array dikirimkan ke normalisasi_piksel_standar() sebelum masuk ke jaringan FaceNet.
     """
     if isinstance(gambar_input, Image.Image):
         array_gambar = np.array(gambar_input.convert("RGB"), dtype=np.uint8)
@@ -29,14 +23,34 @@ def ubah_ukuran_piksel_wajah(
     tinggi_asal, lebar_asal = array_gambar.shape[:2]
     lebar_target, tinggi_target = int(ukuran_target[0]), int(ukuran_target[1])
 
+    # Menambahkan padding tepi agar rasio persegi 1:1 terjaga tanpa memotong fitur wajah ataupun menarik proporsi wajah
+    if tinggi_asal != lebar_asal and tinggi_asal > 0 and lebar_asal > 0:
+        sisi_maks = max(tinggi_asal, lebar_asal)
+        pad_atas = (sisi_maks - tinggi_asal) // 2
+        pad_bawah = sisi_maks - tinggi_asal - pad_atas
+        pad_kiri = (sisi_maks - lebar_asal) // 2
+        pad_kanan = sisi_maks - lebar_asal - pad_kiri
+        array_persegi = cv2.copyMakeBorder(
+            array_gambar,
+            pad_atas,
+            pad_bawah,
+            pad_kiri,
+            pad_kanan,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+    else:
+        array_persegi = array_gambar
+
+    tinggi_persegi, lebar_persegi = array_persegi.shape[:2]
+
     # Menggunakan interpolasi INTER_AREA saat memperkecil gambar dan INTER_LINEAR saat memperbesar gambar
     metode_interpolasi = (
         cv2.INTER_AREA
-        if (tinggi_asal > tinggi_target or lebar_asal > lebar_target)
+        if (tinggi_persegi > tinggi_target or lebar_persegi > lebar_target)
         else cv2.INTER_LINEAR
     )
     gambar_160x160 = cv2.resize(
-        array_gambar,
+        array_persegi,
         (lebar_target, tinggi_target),
         interpolation=metode_interpolasi,
     )
@@ -45,21 +59,43 @@ def ubah_ukuran_piksel_wajah(
 
 def normalisasi_piksel_standar(gambar_rgb_160x160) -> np.ndarray:
     """
-    Menghitung rata-rata (mean) dan simpangan baku (standard deviation) nilai piksel RGB secara manual,
-    lalu menormalisasi setiap piksel menggunakan rumus (piksel - mean) / std_adjusted menjadi float32.
-    Normalisasi ini menyamakan distribusi kontras cahaya sebelum masuk ke jaringan FaceNet.
+    Menyeimbangkan kontras lokal luminansi dengan CLAHE ringan lalu menghitung rata-rata (mean)
+    dan simpangan baku (standard deviation) per kanal RGB (axis=(0, 1)) secara manual menggunakan
+    rumus (piksel - mean_kanal) / std_kanal_aman menjadi float32.
+    Normalisasi per-kanal ini menghilangkan bias suhu warna layar monitor/kamera HP maupun foto hitam-putih
+    sebelum masuk ke jaringan FaceNet.
     """
     if isinstance(gambar_rgb_160x160, Image.Image):
-        array_piksel = np.array(gambar_rgb_160x160, dtype=np.float32)
+        array_mentah = np.array(gambar_rgb_160x160)
     else:
-        array_piksel = np.asarray(gambar_rgb_160x160, dtype=np.float32)
+        array_mentah = np.asarray(gambar_rgb_160x160)
 
-    nilai_rata_rata = float(np.mean(array_piksel))
-    nilai_simpangan_baku = float(np.std(array_piksel))
-    batas_minimum_std = 1.0 / float(np.sqrt(max(array_piksel.size, 1)))
-    pembagi_std_aman = max(nilai_simpangan_baku, batas_minimum_std)
+    # Menerapkan penyeimbangan kontras lokal (CLAHE) ringan pada kanal luminansi bila input berupa citra RGB 8-bit
+    if array_mentah.ndim == 3 and array_mentah.shape[2] == 3 and array_mentah.dtype == np.uint8:
+        citra_lab = cv2.cvtColor(array_mentah, cv2.COLOR_RGB2LAB)
+        kanal_l, kanal_a, kanal_b = cv2.split(citra_lab)
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(4, 4))
+        kanal_l_clahe = clahe.apply(kanal_l)
+        kanal_l_seimbang = cv2.addWeighted(kanal_l, 0.50, kanal_l_clahe, 0.50, 0)
+        citra_lab_seimbang = cv2.merge((kanal_l_seimbang, kanal_a, kanal_b))
+        array_piksel = cv2.cvtColor(citra_lab_seimbang, cv2.COLOR_LAB2RGB).astype(np.float32)
+    else:
+        array_piksel = array_mentah.astype(np.float32)
 
-    array_ternormalisasi = (array_piksel - nilai_rata_rata) / pembagi_std_aman
+    if array_piksel.ndim == 3:
+        nilai_rata_rata = np.mean(array_piksel, axis=(0, 1), keepdims=True)
+        nilai_simpangan_baku = np.std(array_piksel, axis=(0, 1), keepdims=True)
+        jumlah_piksel_spasial = max(int(array_piksel.shape[0] * array_piksel.shape[1]), 1)
+        batas_minimum_std = 1.0 / float(np.sqrt(jumlah_piksel_spasial))
+        pembagi_std_aman = np.maximum(nilai_simpangan_baku, batas_minimum_std)
+        array_ternormalisasi = (array_piksel - nilai_rata_rata) / pembagi_std_aman
+    else:
+        nilai_rata_rata = float(np.mean(array_piksel))
+        nilai_simpangan_baku = float(np.std(array_piksel))
+        batas_minimum_std = 1.0 / float(np.sqrt(max(array_piksel.size, 1)))
+        pembagi_std_aman = max(nilai_simpangan_baku, batas_minimum_std)
+        array_ternormalisasi = (array_piksel - nilai_rata_rata) / pembagi_std_aman
+
     return array_ternormalisasi.astype(np.float32)
 
 

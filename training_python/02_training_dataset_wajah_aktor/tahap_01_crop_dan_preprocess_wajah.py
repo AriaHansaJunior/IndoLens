@@ -38,6 +38,48 @@ def bentuk_slug_nama_aktor(teks_nama: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", teks_tanpa_id).lower().strip("_")
 
 
+def hitung_sidik_visual_wajah(citra_rgb_160x160: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Menghitung sidik visual 32x32 skala abu-abu mentah dan ternormalisasi dari crop wajah 160x160
+    untuk menyaring duplikat foto identik/nyaris-identik beda format (.png/.jpg) atau beda resolusi.
+    """
+    abu_kecil = cv2.resize(
+        cv2.cvtColor(citra_rgb_160x160, cv2.COLOR_RGB2GRAY),
+        (32, 32),
+        interpolation=cv2.INTER_AREA,
+    ).astype(np.float32)
+    norm_rata = abu_kecil - float(np.mean(abu_kecil))
+    panjang_norm = float(np.linalg.norm(norm_rata))
+    sidik_norm = (norm_rata / panjang_norm) if panjang_norm > 1e-6 else norm_rata
+    return abu_kecil, sidik_norm
+
+
+def apakah_duplikat_visual(
+    sidik_kandidat: tuple[np.ndarray, np.ndarray],
+    daftar_sidik_tersimpan: list[tuple[np.ndarray, np.ndarray]],
+) -> bool:
+    """
+    Membandingkan sidik visual wajah kandidat (asli dan flip horizontal) terhadap daftar wajah aktor
+    yang sudah diproses agar foto kembar lintas folder/ekstensi tidak masuk ganda ke data latih dan validasi.
+    """
+    abu_kandidat, norm_kandidat = sidik_kandidat
+    abu_cermin = abu_kandidat[:, ::-1]
+    norm_cermin = norm_kandidat[:, ::-1]
+
+    for abu_ada, norm_ada in daftar_sidik_tersimpan:
+        mae_asli = float(np.mean(np.abs(abu_kandidat - abu_ada)))
+        mae_cermin = float(np.mean(np.abs(abu_cermin - abu_ada)))
+        mae_terkecil = min(mae_asli, mae_cermin)
+
+        cos_asli = float(np.sum(norm_kandidat * norm_ada))
+        cos_cermin = float(np.sum(norm_cermin * norm_ada))
+        cos_terbesar = max(cos_asli, cos_cermin)
+
+        if mae_terkecil <= 7.5 or (cos_terbesar >= 0.965 and mae_terkecil <= 12.0):
+            return True
+    return False
+
+
 def baca_konfigurasi_env_mysql(path_file_env: Path = konfig.FILE_ENV_LARAVEL) -> dict:
     """
     Membaca parameter koneksi database MySQL dari file .env Laravel untuk sinkronisasi metadata aktor.
@@ -329,8 +371,10 @@ def ekstrak_dan_preprocess_wajah_dataset(
     total_crop_aktor_asli = 0
     total_crop_aktor_augmentasi = 0
     total_gagal_deteksi_aktor = 0
+    total_duplikat_visual_aktor = 0
 
     for slug_aktor, info_aktor in sorted(peta_data_aktor.items()):
+        sidik_tersimpan_aktor: list[tuple[np.ndarray, np.ndarray]] = []
         manifest_aktor_terproses[slug_aktor] = {
             "actor_id": info_aktor["actor_id"],
             "full_name": info_aktor["full_name"],
@@ -364,6 +408,12 @@ def ekstrak_dan_preprocess_wajah_dataset(
                 potongan_rgb,
                 ukuran_target=konfig.UKURAN_RESOLUSI_WAJAH_FACENET,
             )
+
+            sidik_baru = hitung_sidik_visual_wajah(wajah_rgb_160x160)
+            if apakah_duplikat_visual(sidik_baru, sidik_tersimpan_aktor):
+                total_duplikat_visual_aktor += 1
+                continue
+            sidik_tersimpan_aktor.append(sidik_baru)
 
             nama_dasar = f"{slug_aktor}_{indeks_foto:03d}_{id_gambar}"
             folder_aktor_tujuan = folder_output_aktor / slug_aktor
@@ -426,6 +476,12 @@ def ekstrak_dan_preprocess_wajah_dataset(
         )
 
         nama_random = f"random_{indeks_random:04d}_{path_random.stem}"
+        path_rel_random = path_random.relative_to(konfig.FOLDER_WAJAH_ORANG_RANDOM)
+        if len(path_rel_random.parts) > 1:
+            id_orang_random = f"grup_{bentuk_slug_nama_aktor(path_rel_random.parts[0])}"
+        else:
+            id_orang_random = f"tunggal_{nama_random}"
+
         path_jpg_rand = folder_output_random / "previews" / f"{nama_random}.jpg"
         path_npy_rand = folder_output_random / "tensors" / f"{nama_random}.npy"
         info_simpan_rand = simpan_citra_dan_tensor_wajah(wajah_random_160x160, path_jpg_rand, path_npy_rand)
@@ -433,6 +489,7 @@ def ekstrak_dan_preprocess_wajah_dataset(
         daftar_sampel_orang_random.append(
             {
                 "id_sampel": nama_random,
+                "id_orang": id_orang_random,
                 "path_sumber_asli": str(path_random),
                 "bbox_yolo": bbox_random,
                 "confidence_yolo": round(conf_random, 4),
@@ -489,6 +546,7 @@ def ekstrak_dan_preprocess_wajah_dataset(
             daftar_sampel_orang_random.append(
                 {
                     "id_sampel": nama_adegan,
+                    "id_orang": f"tunggal_{nama_adegan}",
                     "path_sumber_asli": str(path_adegan),
                     "bbox_yolo": bbox_adegan,
                     "confidence_yolo": round(conf_adegan, 4),
@@ -506,6 +564,7 @@ def ekstrak_dan_preprocess_wajah_dataset(
         "jumlah_aktor_terdaftar": len(manifest_aktor_terproses),
         "total_foto_aktor_sumber": total_foto_aktor_sumber,
         "total_crop_aktor_asli": total_crop_aktor_asli,
+        "total_duplikat_visual_aktor": total_duplikat_visual_aktor,
         "total_crop_aktor_augmentasi": total_crop_aktor_augmentasi,
         "total_gagal_deteksi_aktor": total_gagal_deteksi_aktor,
         "total_sampel_orang_random": len(daftar_sampel_orang_random),
@@ -523,7 +582,7 @@ def ekstrak_dan_preprocess_wajah_dataset(
     print("  TAHAP 03: PREPROCESSING & CROP WAJAH 160x160 SELESAI")
     print("=" * 78)
     print(f"[OK] Jumlah aktor terproses           : {len(manifest_aktor_terproses)} aktor")
-    print(f"[OK] Crop wajah aktor asli            : {total_crop_aktor_asli} dari {total_foto_aktor_sumber} foto")
+    print(f"[OK] Crop wajah aktor asli            : {total_crop_aktor_asli} dari {total_foto_aktor_sumber} foto (duplikat visual dilewati: {total_duplikat_visual_aktor})")
     print(f"[OK] Variasi augmentasi wajah aktor   : {total_crop_aktor_augmentasi} tensor")
     print(f"[OK] Sampel wajah orang random        : {len(daftar_sampel_orang_random)} tensor")
     print(f"[OK] Manifest disimpan ke             : {path_manifest_utama}")

@@ -121,7 +121,7 @@ DAFTAR_KANDIDAT_TUNING_YOLO = [
 # 3. Menjaga keseimbangan antara ketajaman fitur biometrik wajah (tidak pecah seperti 64x64)
 #    dan kecepatan inferensi kamera real-time (tidak membebani memori GPU seperti 224x224 atau 512x512).
 UKURAN_RESOLUSI_WAJAH_FACENET = (160, 160)
-RASIO_MARGIN_CROP_WAJAH = 0.04
+RASIO_MARGIN_CROP_WAJAH = 0.08
 
 # Mengatur hyperparameter pelatihan FaceNet & Triplet Loss dari Epoch 0 beserta Early Stopping
 DIMENSI_VEKTOR_EMBEDDING_FACENET = 512

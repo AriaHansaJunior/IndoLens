@@ -111,6 +111,40 @@ def bandingkan_dua_vektor_embedding(vektor_input: np.ndarray, vektor_target: np.
     return hitung_jarak_euclidean(vektor_input, vektor_target)
 
 
+def bentuk_centroid_tahan_outlier(daftar_vektor: list[np.ndarray]) -> np.ndarray:
+    """
+    Membentuk vektor pusat (centroid) ternormalisasi L2 milik satu aktor dengan menyaring
+    sampel outlier ekstrem terhadap median vektor agar foto buram/rusak tidak menggeser pusat identitas.
+    """
+    matriks_vektor = np.stack(daftar_vektor, axis=0).astype(np.float32)
+    if len(matriks_vektor) <= 4:
+        vektor_centroid = np.mean(matriks_vektor, axis=0)
+        norma_c = float(np.linalg.norm(vektor_centroid))
+        return (vektor_centroid / norma_c).astype(np.float32) if norma_c > 0.0 else vektor_centroid
+
+    vektor_median = np.median(matriks_vektor, axis=0)
+    norma_median = float(np.linalg.norm(vektor_median))
+    if norma_median > 0.0:
+        vektor_median = vektor_median / norma_median
+
+    jarak_ke_median = np.linalg.norm(matriks_vektor - vektor_median[None, :], axis=1)
+    median_jarak = float(np.median(jarak_ke_median))
+    mad_jarak = float(np.median(np.abs(jarak_ke_median - median_jarak)))
+    batas_outlier = max(0.50, median_jarak + max(0.30, 2.5 * mad_jarak))
+
+    masker_valid = jarak_ke_median <= batas_outlier
+    if int(np.sum(masker_valid)) >= max(3, len(matriks_vektor) // 2):
+        matriks_bersih = matriks_vektor[masker_valid]
+    else:
+        matriks_bersih = matriks_vektor
+
+    vektor_centroid = np.mean(matriks_bersih, axis=0)
+    norma_centroid = float(np.linalg.norm(vektor_centroid))
+    if norma_centroid > 0.0:
+        return (vektor_centroid / norma_centroid).astype(np.float32)
+    return vektor_centroid.astype(np.float32)
+
+
 def hitung_jarak_gabungan_per_aktor(
     vektor_wajah_input: np.ndarray,
     daftar_embedding_aktor: list[dict] | np.ndarray,
@@ -118,8 +152,8 @@ def hitung_jarak_gabungan_per_aktor(
     kecualikan_file_npy: set[str] | None = None,
 ) -> float | None:
     """
-    Menghitung skor jarak Euclidean gabungan (50% jarak ke centroid L2 aktor + 50% rata-rata
-    Top-K jarak terdekat) agar satu foto outlier tidak memicu salah deteksi wajah Unknown.
+    Menghitung skor jarak Euclidean gabungan yang seimbang dan tahan variasi pose/tolehan:
+    35% jarak ke centroid L2 tahan-outlier + 65% rata-rata Top-K jarak terdekat tetap.
     """
     kumpulan_vektor: list[np.ndarray] = []
     daftar_jarak_individu: list[float] = []
@@ -147,20 +181,15 @@ def hitung_jarak_gabungan_per_aktor(
     if len(kumpulan_vektor) == 1:
         return float(daftar_jarak_individu[0])
 
-    # Membentuk vektor pusat (centroid) ternormalisasi L2 dari seluruh foto referensi aktor
-    matriks_vektor = np.stack(kumpulan_vektor, axis=0)
-    vektor_centroid = np.mean(matriks_vektor, axis=0)
-    norma_centroid = float(np.linalg.norm(vektor_centroid))
-    if norma_centroid > 0.0:
-        vektor_centroid = vektor_centroid / norma_centroid
+    # Membentuk vektor pusat (centroid) ternormalisasi L2 dengan penyaring outlier ekstrem
+    vektor_centroid = bentuk_centroid_tahan_outlier(kumpulan_vektor)
 
     jarak_ke_centroid = hitung_jarak_euclidean(vektor_wajah_input, vektor_centroid)
     daftar_jarak_individu.sort()
     k_efektif = min(max(1, int(jumlah_topk)), len(daftar_jarak_individu))
     rata_jarak_topk = float(np.mean(daftar_jarak_individu[:k_efektif]))
-    kuantil_25_jarak = float(np.percentile(daftar_jarak_individu, 25))
 
-    return float((0.45 * jarak_ke_centroid) + (0.35 * rata_jarak_topk) + (0.20 * kuantil_25_jarak))
+    return float((0.35 * jarak_ke_centroid) + (0.65 * rata_jarak_topk))
 
 
 def cari_kecocokan_aktor_terdekat(
@@ -168,7 +197,7 @@ def cari_kecocokan_aktor_terdekat(
     kamus_semua_embedding_aktor: dict,
     batas_ambang_jarak: float = BATAS_AMBANG_JARAK_EUCLIDEAN,
     kecualikan_file_npy: set[str] | None = None,
-    selisih_margin_terdekat: float = 0.06,
+    selisih_margin_terdekat: float = 0.04,
     jumlah_topk: int = 3,
 ) -> dict:
     """

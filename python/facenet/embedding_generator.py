@@ -146,6 +146,58 @@ def ekstrak_vektor_embedding_wajah(
     return vektor_embedding_wajah.astype(np.float32)
 
 
+def ekstrak_embedding_wajah_tahan_tolehan(
+    input_citra_wajah,
+    model_facenet_aktif: JaringanFaceNet | None = None,
+    sudah_ternormalisasi: bool = False,
+) -> np.ndarray:
+    """
+    Mengekstrak vektor embedding 512-D gabungan antara pandangan asli dan cermin horizontal (flip)
+    dalam satu batch GPU agar hasil ekstraksi konsisten antara database referensi (.npy), kalibrasi threshold,
+    dan inferensi kamera real-time ketika wajah agak menoleh ke kiri maupun ke kanan.
+    """
+    model_aktif = model_facenet_aktif or muat_model_hasil_training_facenet()
+    perangkat_aktif = next(model_aktif.parameters()).device
+
+    if sudah_ternormalisasi and isinstance(input_citra_wajah, np.ndarray):
+        array_asli = input_citra_wajah.astype(np.float32)
+        array_cermin = np.ascontiguousarray(array_asli[:, ::-1, :]) if array_asli.ndim == 3 else array_asli
+    else:
+        if isinstance(input_citra_wajah, (str, Path)):
+            citra_bgr = baca_file_gambar_ke_array(input_citra_wajah)
+            citra_rgb = ubah_format_bgr_ke_rgb(citra_bgr)
+        else:
+            citra_rgb = ubah_format_bgr_ke_rgb(input_citra_wajah)
+
+        citra_160x160 = ubah_ukuran_piksel_wajah(
+            citra_rgb,
+            ukuran_target=UKURAN_RESOLUSI_WAJAH_FACENET,
+        )
+        array_asli = normalisasi_piksel_standar(citra_160x160)
+        array_cermin = np.ascontiguousarray(array_asli[:, ::-1, :])
+
+    tensor_asli = ubah_array_ke_tensor_chw(array_asli)
+    tensor_cermin = ubah_array_ke_tensor_chw(array_cermin)
+    tensor_batch = torch.cat([tensor_asli, tensor_cermin], dim=0).to(perangkat_aktif)
+
+    with torch.no_grad():
+        keluaran_batch = model_aktif(tensor_batch).detach().cpu().numpy()
+
+    vektor_gabungan = keluaran_batch[0].flatten() + keluaran_batch[1].flatten()
+    if len(vektor_gabungan) > DIMENSI_EMBEDDING_FACENET:
+        vektor_gabungan = vektor_gabungan[:DIMENSI_EMBEDDING_FACENET]
+    elif len(vektor_gabungan) < DIMENSI_EMBEDDING_FACENET:
+        vektor_gabungan = np.pad(
+            vektor_gabungan,
+            (0, DIMENSI_EMBEDDING_FACENET - len(vektor_gabungan)),
+        )
+
+    panjang_norm_l2 = float(np.linalg.norm(vektor_gabungan))
+    if panjang_norm_l2 > 0.0:
+        return (vektor_gabungan / panjang_norm_l2).astype(np.float32)
+    return vektor_gabungan.astype(np.float32)
+
+
 def simpan_vektor_embedding_ke_npy(
     vektor_embedding: np.ndarray,
     path_file_output: str | Path,
@@ -229,6 +281,7 @@ def cari_kecocokan_aktor_terdekat(
 # Menyediakan alias fungsi untuk menjaga kompatibilitas pemanggilan lintas modul di folder python/
 load_facenet_model = muat_model_hasil_training_facenet
 generate_embedding = ekstrak_vektor_embedding_wajah
+generate_pose_tolerant_embedding = ekstrak_embedding_wajah_tahan_tolehan
 save_embedding = simpan_vektor_embedding_ke_npy
 load_actor_embeddings = muat_daftar_embedding_aktor
 calculate_euclidean_distance = hitung_jarak_euclidean_vektor
