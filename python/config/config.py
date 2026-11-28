@@ -41,7 +41,6 @@ FILE_BOBOT_HASIL_TRAINING_FACENET = WEIGHTS_DIR / "hasil_training_facenet_aktor.
 
 # Menyediakan alias kompatibilitas untuk modul detektor dan service runtime
 YOLO_MODEL_PATH = FILE_BOBOT_HASIL_TRAINING_YOLO
-YOLO_FALLBACK_MODEL = None
 
 # Mengatur parameter deteksi wajah YOLOv8 saat inferensi kamera dan ekstraksi dataset
 FRAME_SAMPLE_RATE = int(os.getenv("FRAME_SAMPLE_RATE", 3))

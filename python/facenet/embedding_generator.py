@@ -281,52 +281,8 @@ def simpan_vektor_embedding_ke_npy(
     return str(path_tujuan)
 
 
-def muat_daftar_embedding_aktor(
-    nama_slug_aktor: str,
-    folder_dasar_embedding: str | Path = EMBEDDING_PATH,
-) -> list[dict]:
-    """
-    Mendelegasikan pemuatan daftar embedding satu aktor ke implementasi resmi di recognition/embedding_matcher.py.
-    """
-    from recognition.embedding_matcher import muat_embedding_satu_aktor
-
-    return muat_embedding_satu_aktor(
-        nama_slug_aktor=nama_slug_aktor,
-        folder_dasar_embedding=folder_dasar_embedding,
-    )
-
-
-def hitung_jarak_euclidean_vektor(vektor_pertama, vektor_kedua) -> float:
-    """
-    Mendelegasikan perhitungan jarak Euclidean ke implementasi resmi di recognition/euclidean_distance.py.
-    """
-    from recognition.euclidean_distance import hitung_jarak_euclidean
-
-    return hitung_jarak_euclidean(vektor_pertama, vektor_kedua)
-
-
-def cari_kecocokan_aktor_terdekat(
-    vektor_wajah_input: np.ndarray,
-    kamus_semua_embedding_aktor: dict,
-    batas_ambang_jarak: float = BATAS_AMBANG_JARAK_EUCLIDEAN,
-) -> dict:
-    """
-    Mendelegasikan pencocokan aktor terdekat ke satu-satunya implementasi resmi di recognition/embedding_matcher.py.
-    """
-    from recognition.embedding_matcher import cari_kecocokan_aktor_terdekat as _cari_kecocokan_resmi
-
-    return _cari_kecocokan_resmi(
-        vektor_wajah_input=vektor_wajah_input,
-        kamus_semua_embedding_aktor=kamus_semua_embedding_aktor,
-        batas_ambang_jarak=batas_ambang_jarak,
-    )
-
-
-# Menyediakan alias fungsi untuk menjaga kompatibilitas pemanggilan lintas modul di folder python/
+# Menyediakan alias fungsi ekstraksi embedding untuk modul internal
 load_facenet_model = muat_model_hasil_training_facenet
 generate_embedding = ekstrak_vektor_embedding_wajah
 generate_pose_tolerant_embedding = ekstrak_embedding_wajah_tahan_tolehan
 save_embedding = simpan_vektor_embedding_ke_npy
-load_actor_embeddings = muat_daftar_embedding_aktor
-calculate_euclidean_distance = hitung_jarak_euclidean_vektor
-find_best_match = cari_kecocokan_aktor_terdekat

@@ -9,7 +9,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from config.config import FACE_DISTANCE_THRESHOLD, FRAME_SAMPLE_RATE, MIN_FACE_CONFIDENCE
-from facenet.embedding_generator import generate_embedding
+from facenet.embedding_generator import ekstrak_embedding_wajah_tahan_tolehan
 from yolo.detector import load_model as yolo_load_model, predict_frame as yolo_predict_frame
 from yolo.video_processor import open_video, read_frame, release_video
 from yolo.frame_extractor import get_total_frame, get_fps
@@ -21,30 +21,21 @@ from recognition.recognition_result import export_recognition
 
 def recognize_face(face_input, all_actor_embeddings=None, threshold=FACE_DISTANCE_THRESHOLD):
     """
-    Recognize a single face crop using FaceNet 128-D embedding and minimum Euclidean distance.
-    
-    LOCK 6: One Face = One Embedding.
-    
-    :param face_input: numpy.ndarray, PIL Image, or file path of cropped face
-    :param all_actor_embeddings: pre-loaded dict of reference embeddings (loaded automatically if None)
-    :param threshold: float distance threshold
-    :return: dict classification result {"actor": str, "distance": float, "status": str}
+    Mencocokkan satu potongan citra wajah menggunakan ekstraksi embedding tahan-tolehan (512-D)
+    dan pencocokan Euclidean gabungan (0.35 centroid + 0.65 Top-3) melalui recognition/embedding_matcher.py.
     """
     if face_input is None:
         return {
             "actor": "Tidak Dikenali",
             "distance": 999.0,
-            "status": "unknown"
+            "status": "unknown",
         }
 
     if all_actor_embeddings is None:
         all_actor_embeddings = load_all_embeddings()
 
-    # Generate 128-D FaceNet L2-normalized embedding
-    emb = generate_embedding(face_input)
-
-    # Find minimum distance match across all actor reference embeddings
-    match_res = find_best_match(emb, all_actor_embeddings, threshold=threshold)
+    emb = ekstrak_embedding_wajah_tahan_tolehan(face_input)
+    match_res = find_best_match(emb, all_actor_embeddings, batas_ambang_jarak=threshold)
     return match_res
 
 

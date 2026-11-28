@@ -173,14 +173,25 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.norm(vektor_tunggal)), 1.0, places=4)
 
         # Memastikan Sesi 4: tidak ada np.pad/slice diam-diam ketika dimensi keluaran model berbeda
+        import facenet.embedding_generator as modul_emb_gen
         from facenet.embedding_generator import (
             validasi_vektor_keluaran_model,
             muat_model_hasil_training_facenet,
             ambil_metadata_model_facenet_aktif,
-            cari_kecocokan_aktor_terdekat as cari_kecocokan_delegasi,
         )
         with self.assertRaises(ValueError):
             validasi_vektor_keluaran_model(np.ones(128, dtype=np.float32), dimensi_diharapkan=512)
+
+        # Memastikan fungsi pencocokan/jarak redundan telah dihapus dari facenet/embedding_generator.py
+        for nama_redundan in (
+            "cari_kecocokan_aktor_terdekat",
+            "muat_daftar_embedding_aktor",
+            "hitung_jarak_euclidean_vektor",
+            "find_best_match",
+            "load_actor_embeddings",
+            "calculate_euclidean_distance",
+        ):
+            self.assertFalse(hasattr(modul_emb_gen, nama_redundan))
 
         # Memastikan checkpoint 128-D dimuat sesuai dimensinya tanpa np.pad ke 512-D dan model_signature dihitung dari file .pth final
         path_ckpt_128 = self.folder_sementara / "uji_model_128.pth"
@@ -205,11 +216,6 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertEqual(meta_termuat_128["model_signature"], sha_aktual_128)
         vektor_128 = ekstrak_embedding_wajah_tahan_tolehan(citra_uji, model_facenet_aktif=model_termuat_128)
         self.assertEqual(vektor_128.shape, (128,))
-
-        # Memastikan fungsi pencocokan di embedding_generator mendelegasikan ke embedding_matcher resmi (format status known/unknown)
-        hasil_delegasi = cari_kecocokan_delegasi(vektor_tunggal, {}, batas_ambang_jarak=0.46)
-        self.assertIn("status", hasil_delegasi)
-        self.assertEqual(hasil_delegasi["status"], "unknown")
 
     def test_04_pencocokan_euclidean_dan_evaluasi_matrix_f1(self):
         """Memastikan presisi penuh internal matcher tanpa penalti palsu, Recall salah tebak antar-aktor, Macro-F1, FAR, FRR-Reject, dan Confusion Matrix 8x8 akurat."""
