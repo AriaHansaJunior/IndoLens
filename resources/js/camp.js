@@ -15,6 +15,7 @@ const CampManager = {
         this.initFaceImageManagement();
         this.initAgeCalculator();
         this.initPhotoPreview();
+        this.initFilmographyBuilder();
     },
 
     /**
@@ -537,6 +538,50 @@ const CampManager = {
             } else {
                 previewWrap.style.display = 'none';
             }
+        });
+    },
+
+    /**
+     * 7. Dynamic Filmography Row Builder (Create Actor Page)
+     */
+    initFilmographyBuilder() {
+        const container = document.getElementById('filmographyRowsContainer');
+        const btnAdd = document.getElementById('btnAddFilmographyRow');
+        if (!container || !btnAdd) return;
+
+        let nextIndex = container.querySelectorAll('.filmography-form-row').length;
+
+        const bindRemove = (btn) => {
+            btn.addEventListener('click', () => {
+                const rows = container.querySelectorAll('.filmography-form-row');
+                const targetRow = btn.closest('.filmography-form-row');
+                if (!targetRow) return;
+
+                if (rows.length <= 1) {
+                    targetRow.querySelectorAll('input').forEach(inp => { inp.value = ''; });
+                    return;
+                }
+                targetRow.remove();
+            });
+        };
+
+        container.querySelectorAll('.js-remove-filmography-row').forEach(bindRemove);
+
+        btnAdd.addEventListener('click', () => {
+            const idx = nextIndex++;
+            const row = document.createElement('div');
+            row.className = 'filmography-form-row';
+            row.setAttribute('data-row-index', String(idx));
+            row.innerHTML = `
+                <input type="text" name="filmography[${idx}][movie_title]" class="form-input" placeholder="Movie Title (e.g. Sekawan Limo)">
+                <input type="text" name="filmography[${idx}][character_name]" class="form-input" placeholder="Character Role (e.g. Bagas)">
+                <input type="number" name="filmography[${idx}][release_year]" class="form-input" placeholder="Year (e.g. 2024)" min="1900" max="2100">
+                <input type="text" name="filmography[${idx}][genre]" class="form-input" placeholder="Genre (optional)">
+                <button type="button" class="btn-action btn-delete js-remove-filmography-row" title="Remove row">&times;</button>
+            `;
+            container.appendChild(row);
+            const removeBtn = row.querySelector('.js-remove-filmography-row');
+            if (removeBtn) bindRemove(removeBtn);
         });
     }
 };

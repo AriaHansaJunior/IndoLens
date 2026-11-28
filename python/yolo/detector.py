@@ -10,12 +10,15 @@ from config.config import (
     BATAS_CONFIDENCE_DETEKSI_YOLO,
     BATAS_IOU_NMS_YOLO,
     UKURAN_GAMBAR_INFERENSI_YOLO,
+    RASIO_MARGIN_CROP_WAJAH,
+    UKURAN_MINIMUM_BBOX_WAJAH_YOLO,
 )
 from yolo.video_processor import open_video, read_frame, release_video
 from yolo.frame_extractor import get_total_frame, get_fps, get_resolution
 from yolo.face_cropper import (
     potong_kotak_wajah_dengan_margin,
     validasi_potongan_wajah,
+    validasi_ukuran_bbox_yolo,
 )
 
 # Menyimpan instance model YOLOv8 hasil training di memori agar tidak dimuat berulang kali
@@ -89,12 +92,14 @@ def deteksi_kotak_wajah_pada_frame(frame_gambar) -> list[Any]:
 
 def prediksi_wajah_pada_frame(
     frame_gambar,
-    rasio_margin_crop: float = 0.12,
+    rasio_margin_crop: float = RASIO_MARGIN_CROP_WAJAH,
+    ukuran_minimum_bbox: int = UKURAN_MINIMUM_BBOX_WAJAH_YOLO,
+    sertakan_deteksi_ditolak: bool = False,
 ) -> list[dict]:
     """
-    Mendeteksi seluruh wajah pada frame_gambar, memotong area kotak wajah dengan margin 12%
-    melalui python/yolo/face_cropper.py, lalu mengembalikan daftar koordinat bbox, skor confidence,
-    dan array piksel wajah untuk dikirim ke modul preprocessing dan FaceNet.
+    Mendeteksi seluruh wajah pada frame_gambar, memvalidasi ukuran bbox asli YOLOv8 (>= 48x48 piksel sebelum margin),
+    memotong area kotak wajah persegi dengan margin 8% melalui python/yolo/face_cropper.py,
+    lalu mengembalikan daftar koordinat bbox, skor confidence, status crop, dan array piksel wajah.
     """
     if frame_gambar is None:
         return []
@@ -113,18 +118,45 @@ def prediksi_wajah_pada_frame(
             skor_confidence = float(kotak_deteksi.conf[0].cpu().numpy().item())
 
             koordinat_bbox = [x1, y1, x2, y2]
+            if not validasi_ukuran_bbox_yolo(koordinat_bbox, ukuran_minimum_piksel=ukuran_minimum_bbox):
+                if sertakan_deteksi_ditolak:
+                    daftar_wajah_terdeteksi.append(
+                        {
+                            "bbox": koordinat_bbox,
+                            "confidence": round(skor_confidence, 4),
+                            "crop": None,
+                            "crop_status": "face_too_small",
+                        }
+                    )
+                continue
+
             foto_ekstraksi_wajah = potong_kotak_wajah_dengan_margin(
                 frame_gambar,
                 koordinat_bbox,
                 rasio_margin=rasio_margin_crop,
+                wajib_persegi=True,
             )
 
-            if validasi_potongan_wajah(foto_ekstraksi_wajah):
+            if validasi_potongan_wajah(
+                foto_ekstraksi_wajah,
+                ukuran_minimum_piksel=ukuran_minimum_bbox,
+                wajib_persegi=True,
+            ):
                 daftar_wajah_terdeteksi.append(
                     {
                         "bbox": koordinat_bbox,
                         "confidence": round(skor_confidence, 4),
                         "crop": foto_ekstraksi_wajah,
+                        "crop_status": "valid",
+                    }
+                )
+            elif sertakan_deteksi_ditolak:
+                daftar_wajah_terdeteksi.append(
+                    {
+                        "bbox": koordinat_bbox,
+                        "confidence": round(skor_confidence, 4),
+                        "crop": None,
+                        "crop_status": "skipped_invalid_crop",
                     }
                 )
 

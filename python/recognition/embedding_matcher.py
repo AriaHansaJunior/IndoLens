@@ -1,4 +1,4 @@
-"""Modul pencocokan vektor embedding wajah kamera terhadap database embedding referensi (.npy) di python/embeddings/."""
+"""Modul tunggal pencocokan vektor embedding wajah (Single Source of Truth) terhadap database referensi (.npy) di python/embeddings/."""
 
 import json
 import sys
@@ -13,6 +13,10 @@ from config.dataset import (
     EMBEDDING_PATH,
     DIMENSI_EMBEDDING_FACENET,
     BATAS_AMBANG_JARAK_EUCLIDEAN,
+    PETA_SLUG_AKTOR_TARGET_RESMI,
+    PREPROCESSING_SIGNATURE_AKTIF,
+    ambil_nama_resmi_aktor_target,
+    normalisasi_slug_identitas_aktor,
 )
 from recognition.euclidean_distance import (
     hitung_jarak_euclidean,
@@ -23,36 +27,55 @@ from recognition.threshold import (
     klasifikasikan_hasil_pencocokan_wajah,
 )
 
+# Menetapkan parameter baseline pencocokan gabungan Centroid + Top-K dan Ambiguity Margin
+BOBOT_CENTROID_MATCHER = 0.35
+BOBOT_TOPK_MATCHER = 0.65
+JUMLAH_TOPK_MATCHER = 3
+SELISIH_MARGIN_AMBIGUITAS_DEFAULT = 0.04
+
 
 def muat_embedding_satu_aktor(
     nama_slug_aktor: str,
     folder_dasar_embedding: str | Path = EMBEDDING_PATH,
     daftar_file_diizinkan: set | list | None = None,
     nama_lengkap_aktor: str | None = None,
+    dimensi_diharapkan: int | None = None,
 ) -> list[dict]:
     """
-    Membaca seluruh file vektor .npy (512-D) milik satu aktor dari folder python/embeddings/<nama_slug_aktor>
-    beserta nama lengkap aktor dari manifest.json.
+    Membaca file vektor .npy milik satu aktor dari folder python/embeddings/<nama_slug_aktor>
+    beserta nama lengkap resmi aktor dari manifest.json.
     """
-    folder_aktor = Path(folder_dasar_embedding) / nama_slug_aktor
+    slug_bersih = normalisasi_slug_identitas_aktor(nama_slug_aktor)
+    nama_resmi = PETA_SLUG_AKTOR_TARGET_RESMI.get(slug_bersih)
+    if nama_resmi is None:
+        return []
+    if nama_lengkap_aktor is not None and ambil_nama_resmi_aktor_target(nama_lengkap_aktor) != nama_resmi:
+        return []
+
+    folder_aktor = Path(folder_dasar_embedding) / slug_bersih
     daftar_embedding = []
     if not folder_aktor.exists() or not folder_aktor.is_dir():
         return daftar_embedding
 
+    set_diizinkan = set(daftar_file_diizinkan) if daftar_file_diizinkan is not None else None
+
     for file_npy in sorted(folder_aktor.glob("*.npy")):
-        if daftar_file_diizinkan is not None and file_npy.name not in daftar_file_diizinkan:
+        if set_diizinkan is not None and file_npy.name not in set_diizinkan:
             continue
         try:
-            vektor_npy = np.load(str(file_npy))
-            if len(vektor_npy) == DIMENSI_EMBEDDING_FACENET:
-                daftar_embedding.append(
-                    {
-                        "file": file_npy.name,
-                        "path": str(file_npy),
-                        "embedding": vektor_npy,
-                        "full_name": nama_lengkap_aktor or nama_slug_aktor.replace("_", " ").title(),
-                    }
-                )
+            vektor_npy = np.load(str(file_npy)).astype(np.float32).flatten()
+            if dimensi_diharapkan is not None and len(vektor_npy) != int(dimensi_diharapkan):
+                continue
+            if dimensi_diharapkan is None and len(vektor_npy) not in {128, 256, DIMENSI_EMBEDDING_FACENET}:
+                continue
+            daftar_embedding.append(
+                {
+                    "file": file_npy.name,
+                    "path": str(file_npy),
+                    "embedding": vektor_npy,
+                    "full_name": nama_resmi,
+                }
+            )
         except Exception:
             continue
 
@@ -61,10 +84,13 @@ def muat_embedding_satu_aktor(
 
 def muat_semua_database_embedding_aktor(
     folder_dasar_embedding: str | Path = EMBEDDING_PATH,
+    subset_split: str | None = None,
 ) -> dict[str, list[dict]]:
     """
-    Memuat seluruh embedding referensi (.npy) untuk semua aktor yang terdaftar di python/embeddings/manifest.json
-    ke dalam memori untuk pencocokan Euclidean Distance pada evaluasi maupun kamera real-time.
+    Memuat embedding referensi (.npy) untuk seluruh aktor target di python/embeddings/manifest.json:
+    - Apabila subset_split == None (runtime kamera): memuat seluruh 'files' aktif.
+    - Apabila subset_split == 'train' (gallery evaluasi Tahap 04): hanya memuat 'train_files' (80%).
+    - Apabila subset_split == 'val': hanya memuat 'val_files' (20%).
     """
     path_dasar = Path(folder_dasar_embedding)
     kamus_semua_embedding: dict[str, list[dict]] = {}
@@ -73,30 +99,44 @@ def muat_semua_database_embedding_aktor(
 
     file_manifest = path_dasar / "manifest.json"
     data_aktor_manifest = {}
+    dimensi_manifest = None
     if file_manifest.exists():
         try:
             isi_json = json.loads(file_manifest.read_text(encoding="utf-8"))
             data_aktor_manifest = isi_json.get("actors", {})
+            if isi_json.get("embedding_dim") is not None:
+                dimensi_manifest = int(isi_json["embedding_dim"])
         except Exception:
             data_aktor_manifest = {}
 
     for item_folder in sorted(path_dasar.iterdir()):
         if item_folder.is_dir() and not item_folder.name.startswith("."):
             slug_aktor = item_folder.name
+            if slug_aktor not in PETA_SLUG_AKTOR_TARGET_RESMI:
+                continue
             meta_aktor = (
                 data_aktor_manifest.get(slug_aktor, {})
                 if isinstance(data_aktor_manifest, dict)
                 else {}
             )
-            nama_lengkap = meta_aktor.get("full_name")
-            file_aktif = meta_aktor.get("files")
-            set_file_aktif = set(file_aktif) if isinstance(file_aktif, list) and file_aktif else None
+            nama_lengkap = PETA_SLUG_AKTOR_TARGET_RESMI[slug_aktor]
+
+            if subset_split == "train" and isinstance(meta_aktor, dict) and "train_files" in meta_aktor:
+                file_aktif = meta_aktor.get("train_files", [])
+                set_file_aktif = set(file_aktif)
+            elif subset_split == "val" and isinstance(meta_aktor, dict) and "val_files" in meta_aktor:
+                file_aktif = meta_aktor.get("val_files", [])
+                set_file_aktif = set(file_aktif)
+            else:
+                file_aktif = meta_aktor.get("files") if isinstance(meta_aktor, dict) else None
+                set_file_aktif = set(file_aktif) if isinstance(file_aktif, list) and file_aktif else None
 
             koleksi_embedding_aktor = muat_embedding_satu_aktor(
                 slug_aktor,
                 folder_dasar_embedding=path_dasar,
                 daftar_file_diizinkan=set_file_aktif,
                 nama_lengkap_aktor=nama_lengkap,
+                dimensi_diharapkan=dimensi_manifest,
             )
             if koleksi_embedding_aktor:
                 kamus_semua_embedding[slug_aktor] = koleksi_embedding_aktor
@@ -104,9 +144,78 @@ def muat_semua_database_embedding_aktor(
     return kamus_semua_embedding
 
 
+def validasi_sinkronisasi_manifest_dan_model(
+    folder_dasar_embedding: str | Path = EMBEDDING_PATH,
+    path_bobot_facenet: str | Path | None = None,
+) -> tuple[bool, str, dict]:
+    """
+    Memeriksa kecocokan identitas model_signature (SHA-256 64 karakter file .pth final),
+    preprocessing_signature (SHA-256 64 karakter konfigurasi preprocessing), arsitektur,
+    dan dimensi_embedding antara checkpoint .pth aktif dengan python/embeddings/manifest.json.
+    """
+    from facenet.embedding_generator import ambil_metadata_model_facenet_aktif
+
+    path_manifest = Path(folder_dasar_embedding) / "manifest.json"
+    if not path_manifest.exists():
+        return False, f"File manifest embedding belum ditemukan di: {path_manifest}", {}
+
+    try:
+        isi_manifest = json.loads(path_manifest.read_text(encoding="utf-8"))
+    except Exception as galat_json:
+        return False, f"Gagal membaca manifest.json: {galat_json}", {}
+
+    meta_model = ambil_metadata_model_facenet_aktif(path_bobot_facenet)
+    sig_model_aktif = str(meta_model.get("model_signature", ""))
+    sig_model_manifest = str(isi_manifest.get("model_signature", ""))
+
+    if not sig_model_manifest:
+        return (
+            False,
+            "Gallery embedding (manifest.json) belum memiliki model_signature. Jalankan ulang Tahap 03 pada Notebook 02.",
+            isi_manifest,
+        )
+
+    if sig_model_aktif != sig_model_manifest:
+        return (
+            False,
+            f"Fingerprint model_signature tidak cocok antara .pth aktif ({sig_model_aktif[:12]}...) dan manifest.json ({sig_model_manifest[:12]}...). "
+            "Jalankan ulang Tahap 03 (buat_database_embedding_referensi) untuk menyinkronkan gallery .npy.",
+            isi_manifest,
+        )
+
+    dim_model = int(meta_model.get("dimensi_embedding", DIMENSI_EMBEDDING_FACENET))
+    dim_manifest = int(isi_manifest.get("embedding_dim", -1))
+    if dim_model != dim_manifest:
+        return (
+            False,
+            f"Dimensi embedding model ({dim_model}-D) tidak cocok dengan manifest.json ({dim_manifest}-D).",
+            isi_manifest,
+        )
+
+    ars_model = str(meta_model.get("arsitektur", ""))
+    ars_manifest = str(isi_manifest.get("arsitektur", ""))
+    if ars_manifest and ars_model != ars_manifest:
+        return (
+            False,
+            f"Arsitektur model ({ars_model}) tidak cocok dengan manifest.json ({ars_manifest}).",
+            isi_manifest,
+        )
+
+    preproc_manifest = str(isi_manifest.get("preprocessing_signature", ""))
+    if preproc_manifest and preproc_manifest != PREPROCESSING_SIGNATURE_AKTIF:
+        return (
+            False,
+            f"Konfigurasi preprocessing berubah ({PREPROCESSING_SIGNATURE_AKTIF[:12]}... vs manifest {preproc_manifest[:12]}...). "
+            "Jalankan ulang Tahap 01 s/d Tahap 03.",
+            isi_manifest,
+        )
+
+    return True, "Fingerprint model_signature dan preprocessing_signature sinkron.", isi_manifest
+
+
 def bandingkan_dua_vektor_embedding(vektor_input: np.ndarray, vektor_target: np.ndarray) -> float:
     """
-    Menghitung jarak Euclidean antara dua vektor embedding 512-D melalui modul euclidean_distance.py.
+    Menghitung jarak Euclidean antara dua vektor embedding melalui modul euclidean_distance.py.
     """
     return hitung_jarak_euclidean(vektor_input, vektor_target)
 
@@ -114,7 +223,7 @@ def bandingkan_dua_vektor_embedding(vektor_input: np.ndarray, vektor_target: np.
 def bentuk_centroid_tahan_outlier(daftar_vektor: list[np.ndarray]) -> np.ndarray:
     """
     Membentuk vektor pusat (centroid) ternormalisasi L2 milik satu aktor dengan menyaring
-    sampel outlier ekstrem terhadap median vektor agar foto buram/rusak tidak menggeser pusat identitas.
+    sampel outlier ekstrem terhadap median vektor agar foto buram/ekstrem tidak menggeser pusat identitas.
     """
     matriks_vektor = np.stack(daftar_vektor, axis=0).astype(np.float32)
     if len(matriks_vektor) <= 4:
@@ -148,13 +257,15 @@ def bentuk_centroid_tahan_outlier(daftar_vektor: list[np.ndarray]) -> np.ndarray
 def hitung_jarak_gabungan_per_aktor(
     vektor_wajah_input: np.ndarray,
     daftar_embedding_aktor: list[dict] | np.ndarray,
-    jumlah_topk: int = 3,
+    jumlah_topk: int = JUMLAH_TOPK_MATCHER,
     kecualikan_file_npy: set[str] | None = None,
+    centroid_pratinjau: np.ndarray | None = None,
 ) -> float | None:
     """
-    Menghitung skor jarak Euclidean gabungan yang seimbang dan tahan variasi pose/tolehan:
-    35% jarak ke centroid L2 tahan-outlier + 65% rata-rata Top-K jarak terdekat tetap.
+    Menghitung skor jarak Euclidean gabungan pada presisi floating-point penuh:
+    35% jarak ke centroid L2 tahan-outlier + 65% rata-rata Top-K (K=3) jarak terdekat.
     """
+    vektor_uji = np.asarray(vektor_wajah_input, dtype=np.float32).flatten()
     kumpulan_vektor: list[np.ndarray] = []
     daftar_jarak_individu: list[float] = []
 
@@ -168,12 +279,30 @@ def hitung_jarak_gabungan_per_aktor(
             else:
                 vektor_ref = np.asarray(item_ref, dtype=np.float32).flatten()
 
+            if len(vektor_ref) != len(vektor_uji):
+                raise ValueError(
+                    f"Ketidakcocokan dimensi vektor input ({len(vektor_uji)}-D) terhadap referensi ({len(vektor_ref)}-D)."
+                )
             kumpulan_vektor.append(vektor_ref)
-            daftar_jarak_individu.append(hitung_jarak_euclidean(vektor_wajah_input, vektor_ref))
+            daftar_jarak_individu.append(hitung_jarak_euclidean(vektor_uji, vektor_ref))
     else:
-        vektor_ref = np.asarray(daftar_embedding_aktor, dtype=np.float32).flatten()
-        kumpulan_vektor.append(vektor_ref)
-        daftar_jarak_individu.append(hitung_jarak_euclidean(vektor_wajah_input, vektor_ref))
+        arr_ref = np.asarray(daftar_embedding_aktor, dtype=np.float32)
+        if arr_ref.ndim == 2:
+            if arr_ref.shape[1] != len(vektor_uji):
+                raise ValueError(
+                    f"Ketidakcocokan dimensi vektor input ({len(vektor_uji)}-D) terhadap matriks referensi ({arr_ref.shape[1]}-D)."
+                )
+            jarak_vektor = np.linalg.norm(arr_ref - vektor_uji[None, :], axis=1)
+            daftar_jarak_individu = [float(d) for d in jarak_vektor]
+            kumpulan_vektor = [arr_ref[i] for i in range(len(arr_ref))]
+        else:
+            vektor_ref = arr_ref.flatten()
+            if len(vektor_ref) != len(vektor_uji):
+                raise ValueError(
+                    f"Ketidakcocokan dimensi vektor input ({len(vektor_uji)}-D) terhadap referensi ({len(vektor_ref)}-D)."
+                )
+            kumpulan_vektor.append(vektor_ref)
+            daftar_jarak_individu.append(hitung_jarak_euclidean(vektor_uji, vektor_ref))
 
     if not kumpulan_vektor:
         return None
@@ -181,15 +310,120 @@ def hitung_jarak_gabungan_per_aktor(
     if len(kumpulan_vektor) == 1:
         return float(daftar_jarak_individu[0])
 
-    # Membentuk vektor pusat (centroid) ternormalisasi L2 dengan penyaring outlier ekstrem
-    vektor_centroid = bentuk_centroid_tahan_outlier(kumpulan_vektor)
+    if centroid_pratinjau is not None and not kecualikan_file_npy:
+        vektor_centroid = centroid_pratinjau
+    else:
+        vektor_centroid = bentuk_centroid_tahan_outlier(kumpulan_vektor)
 
-    jarak_ke_centroid = hitung_jarak_euclidean(vektor_wajah_input, vektor_centroid)
+    jarak_ke_centroid = hitung_jarak_euclidean(vektor_uji, vektor_centroid)
     daftar_jarak_individu.sort()
     k_efektif = min(max(1, int(jumlah_topk)), len(daftar_jarak_individu))
     rata_jarak_topk = float(np.mean(daftar_jarak_individu[:k_efektif]))
 
-    return float((0.35 * jarak_ke_centroid) + (0.65 * rata_jarak_topk))
+    return float((BOBOT_CENTROID_MATCHER * jarak_ke_centroid) + (BOBOT_TOPK_MATCHER * rata_jarak_topk))
+
+
+def hitung_peringkat_kandidat_aktor(
+    vektor_wajah_input: np.ndarray,
+    kamus_semua_embedding_aktor: dict,
+    jumlah_topk: int = JUMLAH_TOPK_MATCHER,
+    kecualikan_file_npy: set[str] | None = None,
+    peta_centroid_pratinjau: dict[str, np.ndarray] | None = None,
+) -> list[dict]:
+    """
+    Menghitung dan mengurutkan skor gabungan (0.35 * centroid + 0.65 * Top-3) untuk seluruh aktor target
+    menggunakan presisi floating-point penuh tanpa pembulatan dini.
+    Digunakan sebagai single source of truth baik oleh evaluasi Tahap 04 maupun runtime kamera yolo_service.py.
+    """
+    if vektor_wajah_input is None or len(vektor_wajah_input) == 0 or not kamus_semua_embedding_aktor:
+        return []
+
+    daftar_peringkat: list[dict] = []
+    for kunci_aktor, daftar_item in kamus_semua_embedding_aktor.items():
+        nama_resmi = ambil_nama_resmi_aktor_target(kunci_aktor)
+        if nama_resmi is None:
+            continue
+
+        centroid_slug = (
+            peta_centroid_pratinjau.get(kunci_aktor)
+            if isinstance(peta_centroid_pratinjau, dict)
+            else None
+        )
+        skor_jarak_aktor = hitung_jarak_gabungan_per_aktor(
+            vektor_wajah_input,
+            daftar_item,
+            jumlah_topk=jumlah_topk,
+            kecualikan_file_npy=kecualikan_file_npy,
+            centroid_pratinjau=centroid_slug,
+        )
+        if skor_jarak_aktor is not None:
+            daftar_peringkat.append(
+                {
+                    "slug": normalisasi_slug_identitas_aktor(nama_resmi),
+                    "full_name": nama_resmi,
+                    "match_score": float(skor_jarak_aktor),
+                }
+            )
+
+    daftar_peringkat.sort(key=lambda item: item["match_score"])
+    return daftar_peringkat
+
+
+def evaluasi_keputusan_kandidat_aktor(
+    daftar_peringkat_aktor: list[dict],
+    batas_ambang_jarak: float = BATAS_AMBANG_JARAK_EUCLIDEAN,
+    selisih_margin_terdekat: float = SELISIH_MARGIN_AMBIGUITAS_DEFAULT,
+) -> dict:
+    """
+    Mengevaluasi kandidat aktor peringkat pertama dan kedua terhadap batas_ambang_jarak dan selisih_margin_terdekat
+    menggunakan skor presisi penuh (tanpa pembulatan dini dan tanpa manipulasi penalti jarak buatan),
+    lalu mengembalikan dictionary hasil yang dibulatkan 4 desimal pada tahap akhir.
+    """
+    if not daftar_peringkat_aktor:
+        return klasifikasikan_hasil_pencocokan_wajah(
+            nama_aktor_terdekat=None,
+            jarak_euclidean_minimum=float("inf"),
+            memenuhi_batas_ambang=False,
+            batas_ambang_jarak=batas_ambang_jarak,
+            alasan_penolakan="empty_gallery",
+        )
+
+    kandidat_1 = daftar_peringkat_aktor[0]
+    skor_1 = float(kandidat_1["match_score"])
+    nama_1 = str(kandidat_1["full_name"])
+
+    if len(daftar_peringkat_aktor) >= 2:
+        kandidat_2 = daftar_peringkat_aktor[1]
+        skor_2 = float(kandidat_2["match_score"])
+        nama_2 = str(kandidat_2["full_name"])
+        selisih_aktual = skor_2 - skor_1
+    else:
+        skor_2 = None
+        nama_2 = None
+        selisih_aktual = None
+
+    lolos_ambang = verifikasi_batas_ambang_jarak(
+        skor_1,
+        batas_ambang_jarak=batas_ambang_jarak,
+    )
+    alasan_penolakan = None if lolos_ambang else "above_threshold"
+
+    # Memeriksa ambiguity margin pada presisi penuh tanpa mengubah/merekayasa nilai skor_1
+    if lolos_ambang and selisih_aktual is not None and float(selisih_margin_terdekat) > 0.0:
+        if selisih_aktual < float(selisih_margin_terdekat):
+            lolos_ambang = False
+            alasan_penolakan = "ambiguous_margin"
+
+    return klasifikasikan_hasil_pencocokan_wajah(
+        nama_aktor_terdekat=nama_1,
+        jarak_euclidean_minimum=skor_1,
+        memenuhi_batas_ambang=lolos_ambang,
+        batas_ambang_jarak=batas_ambang_jarak,
+        nama_aktor_kedua=nama_2,
+        skor_kandidat_kedua=skor_2,
+        selisih_margin=selisih_aktual,
+        alasan_penolakan=alasan_penolakan,
+    )
 
 
 def cari_kecocokan_aktor_terdekat(
@@ -197,59 +431,33 @@ def cari_kecocokan_aktor_terdekat(
     kamus_semua_embedding_aktor: dict,
     batas_ambang_jarak: float = BATAS_AMBANG_JARAK_EUCLIDEAN,
     kecualikan_file_npy: set[str] | None = None,
-    selisih_margin_terdekat: float = 0.04,
-    jumlah_topk: int = 3,
+    selisih_margin_terdekat: float = SELISIH_MARGIN_AMBIGUITAS_DEFAULT,
+    jumlah_topk: int = JUMLAH_TOPK_MATCHER,
 ) -> dict:
     """
-    Mencari aktor dengan skor jarak Euclidean gabungan (centroid + Top-K) paling minimum,
-    memverifikasi terhadap batas_ambang_jarak serta selisih jarak terhadap kandidat kedua
-    agar wajah asing yang berada di tengah-tengah dua aktor ditolak sebagai Tidak Dikenali.
+    Mencari aktor dengan skor jarak gabungan (0.35 * centroid + 0.65 * Top-3) paling minimum,
+    memverifikasi terhadap batas_ambang_jarak serta selisih_margin_terdekat dalam presisi penuh,
+    dan mengembalikan hasil pencocokan tanpa penalti jarak palsu.
     """
     if vektor_wajah_input is None or len(vektor_wajah_input) == 0:
-        return klasifikasikan_hasil_pencocokan_wajah(None, float("inf"), False)
-
-    if not kamus_semua_embedding_aktor:
-        return klasifikasikan_hasil_pencocokan_wajah(None, float("inf"), False)
-
-    daftar_skor_aktor: list[tuple[float, str]] = []
-    for kunci_aktor, daftar_item in kamus_semua_embedding_aktor.items():
-        skor_jarak_aktor = hitung_jarak_gabungan_per_aktor(
-            vektor_wajah_input,
-            daftar_item,
-            jumlah_topk=jumlah_topk,
-            kecualikan_file_npy=kecualikan_file_npy,
+        return klasifikasikan_hasil_pencocokan_wajah(
+            nama_aktor_terdekat=None,
+            jarak_euclidean_minimum=float("inf"),
+            memenuhi_batas_ambang=False,
+            batas_ambang_jarak=batas_ambang_jarak,
+            alasan_penolakan="invalid_vector",
         )
-        if skor_jarak_aktor is not None:
-            daftar_skor_aktor.append((skor_jarak_aktor, kunci_aktor))
 
-    if not daftar_skor_aktor:
-        return klasifikasikan_hasil_pencocokan_wajah(None, float("inf"), False)
-
-    daftar_skor_aktor.sort(key=lambda item: item[0])
-    jarak_euclidean_minimum, kunci_aktor_terbaik = daftar_skor_aktor[0]
-
-    nama_tampilan_aktor = kunci_aktor_terbaik
-    daftar_milik_aktor = kamus_semua_embedding_aktor.get(kunci_aktor_terbaik, [])
-    if daftar_milik_aktor and isinstance(daftar_milik_aktor, list):
-        item_pertama = daftar_milik_aktor[0]
-        if isinstance(item_pertama, dict) and item_pertama.get("full_name"):
-            nama_tampilan_aktor = item_pertama["full_name"]
-
-    lolos_ambang = verifikasi_batas_ambang_jarak(
-        jarak_euclidean_minimum,
-        batas_ambang_jarak=batas_ambang_jarak,
+    daftar_peringkat = hitung_peringkat_kandidat_aktor(
+        vektor_wajah_input=vektor_wajah_input,
+        kamus_semua_embedding_aktor=kamus_semua_embedding_aktor,
+        jumlah_topk=jumlah_topk,
+        kecualikan_file_npy=kecualikan_file_npy,
     )
-
-    # Memastikan kandidat terbaik unggul jelas dari kandidat kedua bila terdapat lebih dari 1 aktor
-    if lolos_ambang and len(daftar_skor_aktor) >= 2 and selisih_margin_terdekat > 0.0:
-        jarak_kandidat_kedua = daftar_skor_aktor[1][0]
-        if (jarak_kandidat_kedua - jarak_euclidean_minimum) < float(selisih_margin_terdekat):
-            lolos_ambang = False
-
-    return klasifikasikan_hasil_pencocokan_wajah(
-        nama_tampilan_aktor,
-        jarak_euclidean_minimum,
-        lolos_ambang,
+    return evaluasi_keputusan_kandidat_aktor(
+        daftar_peringkat_aktor=daftar_peringkat,
+        batas_ambang_jarak=batas_ambang_jarak,
+        selisih_margin_terdekat=selisih_margin_terdekat,
     )
 
 

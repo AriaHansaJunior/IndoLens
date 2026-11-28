@@ -63,6 +63,9 @@ class CampController extends Controller
 
                 $actor->update(['photo' => $dirName . '/' . $photoFilename]);
             }
+
+            // Menyimpan daftar filmografi & peran awal ke tabel movies, characters, dan actor_roles bila diisi
+            $this->saveInitialFilmography($actor, $request->input('filmography', []));
         });
 
         return redirect()->route('camp.index')->with('success', 'Actor added successfully.');
@@ -70,6 +73,7 @@ class CampController extends Controller
 
     public function edit(Actor $actor)
     {
+        $actor->load(['characters.movie', 'roles']);
         return view('camp.edit', compact('actor'));
     }
 
@@ -524,6 +528,50 @@ class CampController extends Controller
             'wikipedia' => $request->input('wikipedia') ? trim($request->input('wikipedia')) : null,
             'imdb' => $request->input('imdb') ? trim($request->input('imdb')) : null,
         ];
+    }
+
+    protected function saveInitialFilmography(Actor $actor, array $filmographyRows): void
+    {
+        foreach ($filmographyRows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $title = trim((string) ($row['movie_title'] ?? ''));
+            $characterName = trim((string) ($row['character_name'] ?? ''));
+            if ($title === '' || $characterName === '') {
+                continue;
+            }
+
+            $releaseYear = isset($row['release_year']) && $row['release_year'] !== ''
+                ? (int) $row['release_year']
+                : null;
+            $genre = trim((string) ($row['genre'] ?? '')) ?: null;
+
+            $movie = Movie::whereRaw('LOWER(title) = ?', [strtolower($title)])->first();
+            if (!$movie) {
+                $movie = Movie::create([
+                    'title' => $title,
+                    'release_year' => $releaseYear,
+                    'genre' => $genre,
+                ]);
+            }
+
+            Character::firstOrCreate([
+                'actor_id' => $actor->id,
+                'movie_id' => $movie->id,
+                'character_name' => $characterName,
+            ]);
+
+            ActorRole::updateOrCreate(
+                [
+                    'actor_id' => $actor->id,
+                    'movie_keywords' => strtolower($title),
+                ],
+                [
+                    'character_name' => $characterName,
+                ]
+            );
+        }
     }
 
     protected function actorDirectory(Actor $actor): string

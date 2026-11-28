@@ -18,8 +18,8 @@ class ActiveActorController extends Controller
         $rawActors   = $request->input('actors', []);
         $windowTitle = strtolower(trim((string)$request->input('window_title', '')));
 
-        // Standardize input names to lowercase & trimmed for reliable comparison
-        $cleanActors = array_filter(array_map(fn($name) => strtolower(trim((string)$name)), $rawActors));
+        // Menstandarkan input nama ke huruf kecil & trimmed untuk pencocokan tepat terhadap actors.full_name (tanpa alias)
+        $cleanActors = array_values(array_filter(array_map(fn($name) => strtolower(trim((string) $name)), $rawActors)));
 
         DB::transaction(function () use ($cleanActors, $windowTitle) {
             // Reset all actors to not detected, clear character context

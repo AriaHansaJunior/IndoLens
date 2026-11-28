@@ -132,17 +132,21 @@ class BlokReduksiSpasial(nn.Module):
 
 class JaringanFaceNet(nn.Module):
     """
-    Membangun arsitektur jaringan saraf FaceNet menggunakan PyTorch (tanpa bobot pre-trained)
-    untuk memetakan citra wajah RGB berukuran 160x160 piksel menjadi vektor embedding 512-D ternormalisasi L2.
+    Membangun arsitektur jaringan saraf custom berbasis Inception-Residual menggunakan PyTorch (tanpa bobot pre-trained)
+    untuk memetakan citra wajah RGB berukuran 160x160 piksel menjadi vektor embedding ternormalisasi L2.
 
     Alur reduksi resolusi spasial dari input 160x160 piksel:
     - Tahap Reduksi 1 (Stem Stride 2)    : 160x160 -> 80x80   (64 kanal)
-    - Tahap Reduksi 2 (Reduksi Spasial A): 80x80   -> 40x40   (128 kanal + 2 Blok Inception-Residual)
-    - Tahap Reduksi 3 (Reduksi Spasial B): 40x40   -> 20x20   (256 kanal + 3 Blok Inception-Residual)
-    - Tahap Reduksi 4 (Reduksi Spasial C): 20x20   -> 10x10   (384 kanal + 3 Blok Inception-Residual)
-    - Tahap Reduksi 5 (Reduksi Spasial D): 10x10   -> 5x5     (512 kanal + 2 Blok Inception-Residual)
-    - Global Average Pooling & Proyeksi  : 5x5     -> 1x1     -> Vektor 512-D -> L2 Normalization (||v||_2 = 1.0)
+    - Tahap Reduksi 2 (Reduksi Spasial A): 80x80   -> 40x40   (128 kanal + 2 Blok Inception-Residual, mid=24)
+    - Tahap Reduksi 3 (Reduksi Spasial B): 40x40   -> 20x20   (192 kanal + 3 Blok Inception-Residual, mid=36)
+    - Tahap Reduksi 4 (Reduksi Spasial C): 20x20   -> 10x10   (256 kanal + 3 Blok Inception-Residual, mid=48)
+    - Tahap Reduksi 5 (Reduksi Spasial D): 10x10   -> 5x5     (384 kanal + 2 Blok Inception-Residual, mid=64)
+    - Dual Spatial Pooling & Proyeksi    : Linear GDConv 5x5 (384-D) + Global AvgPool 1x1 (384-D) -> 768-D
+                                           -> BN1d -> Dropout -> Linear(768 -> D) -> BN1d -> L2 Normalization (||v||_2 = 1.0)
     """
+
+    NAMA_ARSITEKTUR = "JaringanFaceNet_DualSpatial_768"
+    VERSI_CHECKPOINT = "2.0"
 
     def __init__(
         self,
@@ -151,6 +155,7 @@ class JaringanFaceNet(nn.Module):
     ):
         super().__init__()
         self.dimensi_embedding = int(dimensi_embedding)
+        self.peluang_dropout = float(peluang_dropout)
 
         # Tahap 1: Stem konvolusi awal (mereduksi 160x160 menjadi 80x80 dengan 64 kanal fitur)
         self.tahap_1_stem_awal = nn.Sequential(
@@ -161,54 +166,44 @@ class JaringanFaceNet(nn.Module):
         # Tahap 2: Reduksi spasial ke 40x40 (128 kanal) diikuti 2 blok Inception-Residual
         self.tahap_2_fitur_40x40 = nn.Sequential(
             BlokReduksiSpasial(64, 128),
-            BlokInceptionResidual(128, kanal_cabang_dalam=32, skala_residual=0.30),
-            BlokInceptionResidual(128, kanal_cabang_dalam=32, skala_residual=0.30),
+            BlokInceptionResidual(128, kanal_cabang_dalam=24, skala_residual=0.30),
+            BlokInceptionResidual(128, kanal_cabang_dalam=24, skala_residual=0.30),
         )
 
-        # Tahap 3: Reduksi spasial ke 20x20 (256 kanal) diikuti 3 blok Inception-Residual
+        # Tahap 3: Reduksi spasial ke 20x20 (192 kanal) diikuti 3 blok Inception-Residual
         self.tahap_3_fitur_20x20 = nn.Sequential(
-            BlokReduksiSpasial(128, 256),
-            BlokInceptionResidual(256, kanal_cabang_dalam=48, skala_residual=0.25),
-            BlokInceptionResidual(256, kanal_cabang_dalam=48, skala_residual=0.25),
-            BlokInceptionResidual(256, kanal_cabang_dalam=48, skala_residual=0.25),
+            BlokReduksiSpasial(128, 192),
+            BlokInceptionResidual(192, kanal_cabang_dalam=36, skala_residual=0.25),
+            BlokInceptionResidual(192, kanal_cabang_dalam=36, skala_residual=0.25),
+            BlokInceptionResidual(192, kanal_cabang_dalam=36, skala_residual=0.25),
         )
 
-        # Tahap 4: Reduksi spasial ke 10x10 (384 kanal) diikuti 3 blok Inception-Residual
+        # Tahap 4: Reduksi spasial ke 10x10 (256 kanal) diikuti 3 blok Inception-Residual
         self.tahap_4_fitur_10x10 = nn.Sequential(
+            BlokReduksiSpasial(192, 256),
+            BlokInceptionResidual(256, kanal_cabang_dalam=48, skala_residual=0.20),
+            BlokInceptionResidual(256, kanal_cabang_dalam=48, skala_residual=0.20),
+            BlokInceptionResidual(256, kanal_cabang_dalam=48, skala_residual=0.20),
+        )
+
+        # Tahap 5: Reduksi spasial ke 5x5 (384 kanal) diikuti 2 blok Inception-Residual
+        self.tahap_5_fitur_5x5 = nn.Sequential(
             BlokReduksiSpasial(256, 384),
             BlokInceptionResidual(384, kanal_cabang_dalam=64, skala_residual=0.20),
             BlokInceptionResidual(384, kanal_cabang_dalam=64, skala_residual=0.20),
-            BlokInceptionResidual(384, kanal_cabang_dalam=64, skala_residual=0.20),
         )
 
-        # Tahap 5: Reduksi spasial ke 5x5 (512 kanal) diikuti 2 blok Inception-Residual
-        self.tahap_5_fitur_5x5 = nn.Sequential(
-            BlokReduksiSpasial(384, 512),
-            BlokInceptionResidual(512, kanal_cabang_dalam=96, skala_residual=0.20),
-            BlokInceptionResidual(512, kanal_cabang_dalam=96, skala_residual=0.20),
-        )
-
-        # Mengekstrak tata letak spasial regional 3x3 (alis/mata/kacamata, hidung/pipi, mulut/dagu) dari peta 10x10
-        self.pool_landmark_3x3 = nn.AdaptiveAvgPool2d((3, 3))
-        self.reduksi_landmark_3x3 = BlokKonvolusiDasar(
-            384, 64, ukuran_kernel=1, langkah_stride=1, ukuran_padding=0
-        )
-
-        # Mengekstrak bobot posisi spasial 5x5 menggunakan Depthwise Separable Convolution (GDConv)
+        # Mengekstrak bobot posisi spasial 5x5 menggunakan Linear Global Depthwise Convolution (GDConv tanpa ReLU)
         self.pool_spasial_5x5 = nn.AdaptiveAvgPool2d((5, 5))
         self.konvolusi_spasial_5x5 = nn.Sequential(
-            nn.Conv2d(512, 512, kernel_size=5, stride=1, padding=0, groups=512, bias=False),
-            nn.BatchNorm2d(512, eps=0.001, momentum=0.1),
-            nn.ReLU(inplace=True),
+            nn.Conv2d(384, 384, kernel_size=5, stride=1, padding=0, groups=384, bias=False),
+            nn.BatchNorm2d(384, eps=0.001, momentum=0.1),
         )
 
-        # Merangkum konteks global 1x1 lalu menggabungkan fitur landmark 3x3 (576-D) + GDConv (512-D) + Global (512-D)
+        # Merangkum konteks global 1x1 lalu menggabungkan GDConv (384-D) + Global AvgPool (384-D) = 768-D
         self.perata_rata_global = nn.AdaptiveAvgPool2d((1, 1))
-        self.dropout_spasial_2d = nn.Dropout2d(p=0.12)
-        self.lapisan_dropout = nn.Dropout(p=peluang_dropout)
-        self.proyeksi_fitur_gabungan = nn.Linear(576 + 512 + 512, 768, bias=False)
-        self.normalisasi_batch_proyeksi = nn.BatchNorm1d(768, eps=0.001, momentum=0.1)
-        self.aktivasi_proyeksi = nn.ReLU(inplace=True)
+        self.normalisasi_batch_gabungan = nn.BatchNorm1d(768, eps=0.001, momentum=0.1)
+        self.lapisan_dropout = nn.Dropout(p=self.peluang_dropout)
         self.lapisan_linear_embedding = nn.Linear(768, self.dimensi_embedding, bias=False)
         self.normalisasi_batch_embedding = nn.BatchNorm1d(self.dimensi_embedding, eps=0.001, momentum=0.1)
 
@@ -228,38 +223,43 @@ class JaringanFaceNet(nn.Module):
             elif isinstance(modul, nn.Linear):
                 nn.init.normal_(modul.weight, mean=0.0, std=0.01)
 
+    def ambil_metadata_arsitektur(self) -> dict:
+        """
+        Mengembalikan metadata identitas arsitektur, versi checkpoint, dimensi embedding, dan jumlah parameter
+        untuk disimpan ke dalam file checkpoint .pth maupun manifest.json.
+        """
+        return {
+            "arsitektur": self.NAMA_ARSITEKTUR,
+            "checkpoint_version": self.VERSI_CHECKPOINT,
+            "dimensi_embedding": self.dimensi_embedding,
+            "total_parameter": int(sum(p.numel() for p in self.parameters())),
+        }
+
     def forward(self, tensor_wajah_chw: torch.Tensor) -> torch.Tensor:
         """
-        Memproses tensor citra wajah [Batch, 3, 160, 160] melewati 5 tahap konvolusi dan menghasilkan
-        vektor embedding [Batch, 512] yang telah dinormalisasi L2 (panjang vektor = 1.0).
+        Memproses tensor citra wajah [Batch, 3, 160, 160] melewati 5 tahap konvolusi dan Dual Spatial Pooling
+        (Linear GDConv 5x5 + Global Average Pooling 1x1 -> 768-D -> Linear -> D) secara end-to-end
+        untuk menghasilkan vektor embedding [Batch, D] yang telah dinormalisasi L2 (panjang vektor = 1.0).
         """
-        peta_fitur = self.tahap_1_stem_awal(tensor_wajah_chw)
-        peta_fitur = self.tahap_2_fitur_40x40(peta_fitur)
-        peta_fitur = self.tahap_3_fitur_20x20(peta_fitur)
-        peta_10x10 = self.tahap_4_fitur_10x10(peta_fitur)
-        peta_10x10_reg = self.dropout_spasial_2d(peta_10x10)
-        peta_5x5 = self.tahap_5_fitur_5x5(peta_10x10_reg)
-        peta_5x5_reg = self.dropout_spasial_2d(peta_5x5)
+        peta_tahap_1 = self.tahap_1_stem_awal(tensor_wajah_chw)
+        peta_tahap_2 = self.tahap_2_fitur_40x40(peta_tahap_1)
+        peta_tahap_3 = self.tahap_3_fitur_20x20(peta_tahap_2)
+        peta_10x10 = self.tahap_4_fitur_10x10(peta_tahap_3)
+        peta_5x5 = self.tahap_5_fitur_5x5(peta_10x10)
 
-        # Mengambil deskriptor landmark regional 3x3 (576-D), deskriptor spasial GDConv 5x5 (512-D), dan global (512-D)
-        fitur_landmark_3x3 = torch.flatten(self.reduksi_landmark_3x3(self.pool_landmark_3x3(peta_10x10_reg)), 1) * 0.55
-        fitur_gdconv_5x5 = torch.flatten(self.konvolusi_spasial_5x5(self.pool_spasial_5x5(peta_5x5_reg)), 1)
-        fitur_global_1x1 = torch.flatten(self.perata_rata_global(peta_5x5_reg), 1)
+        # Mengambil deskriptor spasial linear GDConv 5x5 (384-D) dan deskriptor rata-rata global 1x1 (384-D)
+        fitur_gdconv_5x5 = torch.flatten(self.konvolusi_spasial_5x5(self.pool_spasial_5x5(peta_5x5)), 1)
+        fitur_global_1x1 = torch.flatten(self.perata_rata_global(peta_5x5), 1)
 
-        vektor_gabungan = torch.cat([fitur_landmark_3x3, fitur_gdconv_5x5, fitur_global_1x1], dim=1)
+        vektor_gabungan = torch.cat([fitur_gdconv_5x5, fitur_global_1x1], dim=1)
+        if vektor_gabungan.shape[0] > 1 or not self.training:
+            vektor_gabungan = self.normalisasi_batch_gabungan(vektor_gabungan)
         vektor_gabungan = self.lapisan_dropout(vektor_gabungan)
 
-        vektor_proyeksi = self.proyeksi_fitur_gabungan(vektor_gabungan)
-        if vektor_proyeksi.shape[0] > 1 or not self.training:
-            vektor_proyeksi = self.normalisasi_batch_proyeksi(vektor_proyeksi)
-        vektor_proyeksi = self.aktivasi_proyeksi(vektor_proyeksi)
-        vektor_proyeksi = self.lapisan_dropout(vektor_proyeksi)
-
-        vektor_mentah = self.lapisan_linear_embedding(vektor_proyeksi)
+        vektor_mentah = self.lapisan_linear_embedding(vektor_gabungan)
         if vektor_mentah.shape[0] > 1 or not self.training:
             vektor_mentah = self.normalisasi_batch_embedding(vektor_mentah)
 
-        # Menormalisasi vektor dengan rumus L2 (v / ||v||_2) agar berada pada permukaan hypersphere satuan
         vektor_embedding_l2 = F.normalize(vektor_mentah, p=2, dim=1)
         return vektor_embedding_l2
 

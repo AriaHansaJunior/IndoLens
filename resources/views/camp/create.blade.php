@@ -228,6 +228,57 @@
                     <span class="field-error-msg">{{ $message }}</span>
                 @enderror
             </div>
+
+            <!-- Initial Filmography & Character Roles (Optional) -->
+            <div class="form-group full-width">
+                <div class="filmography-builder-header">
+                    <div>
+                        <label class="form-label">Filmography &amp; Character Roles <span class="label-hint">(Optional - stored directly in MySQL)</span></label>
+                    </div>
+                    <button type="button" class="btn-secondary btn-sm" id="btnAddFilmographyRow">+ Add Movie Role</button>
+                </div>
+
+                @php
+                    $oldFilmography = old('filmography', [['movie_title' => '', 'release_year' => '', 'genre' => '', 'character_name' => '']]);
+                @endphp
+                <div id="filmographyRowsContainer" class="filmography-rows-container">
+                    @foreach($oldFilmography as $idx => $filmRow)
+                        <div class="filmography-form-row" data-row-index="{{ $idx }}">
+                            <input
+                                type="text"
+                                name="filmography[{{ $idx }}][movie_title]"
+                                class="form-input"
+                                placeholder="Movie Title (e.g. Yowis Ben)"
+                                value="{{ $filmRow['movie_title'] ?? '' }}"
+                            >
+                            <input
+                                type="text"
+                                name="filmography[{{ $idx }}][character_name]"
+                                class="form-input"
+                                placeholder="Character Role (e.g. Bayu)"
+                                value="{{ $filmRow['character_name'] ?? '' }}"
+                            >
+                            <input
+                                type="number"
+                                name="filmography[{{ $idx }}][release_year]"
+                                class="form-input"
+                                placeholder="Year (e.g. 2018)"
+                                min="1900"
+                                max="2100"
+                                value="{{ $filmRow['release_year'] ?? '' }}"
+                            >
+                            <input
+                                type="text"
+                                name="filmography[{{ $idx }}][genre]"
+                                class="form-input"
+                                placeholder="Genre (optional)"
+                                value="{{ $filmRow['genre'] ?? '' }}"
+                            >
+                            <button type="button" class="btn-action btn-delete js-remove-filmography-row" title="Remove row">&times;</button>
+                        </div>
+                    @endforeach
+                </div>
+            </div>
         </div>
 
         <div class="form-actions">

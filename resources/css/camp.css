@@ -1343,3 +1343,70 @@
         justify-content: center;
     }
 }
+
+/* ------------------------------------------
+   Filmography Builder & Edit Chips
+   ------------------------------------------ */
+.filmography-builder-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.filmography-shortcut-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.btn-secondary.btn-sm {
+    padding: 7px 14px;
+    font-size: 12.5px;
+    border-radius: 8px;
+}
+
+.filmography-rows-container {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 6px;
+}
+
+.filmography-form-row {
+    display: grid;
+    grid-template-columns: 1.5fr 1.2fr 0.7fr 1.1fr auto;
+    gap: 10px;
+    align-items: center;
+}
+
+.edit-filmography-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+}
+
+.filmography-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 12px;
+    background: #0F1524;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.filmography-chip strong {
+    color: var(--text-white);
+    font-weight: 600;
+}
+
+@media (max-width: 768px) {
+    .filmography-form-row {
+        grid-template-columns: 1fr;
+    }
+}

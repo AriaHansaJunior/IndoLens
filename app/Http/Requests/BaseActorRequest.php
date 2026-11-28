@@ -81,6 +81,31 @@ abstract class BaseActorRequest extends FormRequest
                 'image',
                 'mimes:jpg,jpeg,png',
             ],
+            'filmography' => [
+                'nullable',
+                'array',
+            ],
+            'filmography.*.movie_title' => [
+                'nullable',
+                'string',
+                'max:255',
+            ],
+            'filmography.*.release_year' => [
+                'nullable',
+                'integer',
+                'min:1900',
+                'max:2100',
+            ],
+            'filmography.*.genre' => [
+                'nullable',
+                'string',
+                'max:255',
+            ],
+            'filmography.*.character_name' => [
+                'nullable',
+                'string',
+                'max:255',
+            ],
         ];
     }
 

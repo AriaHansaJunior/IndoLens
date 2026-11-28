@@ -1,4 +1,4 @@
-"""Tahap 03 (Dataset Aktor): Ekstraksi vektor reference embedding 512-D (.npy) memakai FaceNet."""
+"""Tahap 03 (Dataset Aktor): Ekstraksi vektor reference embedding (.npy) memakai JaringanFaceNet beserta metadata split Train/Val dan fingerprint model."""
 
 import json
 import shutil
@@ -18,13 +18,16 @@ for path_tambahan in [FOLDER_ROOT, FOLDER_TRAINING_PYTHON, FOLDER_SUBMODUL_INI, 
         sys.path.insert(0, str(path_tambahan))
 
 import konfigurasi_training as konfig
+from config.dataset import PREPROCESSING_SIGNATURE_AKTIF
 from facenet.embedding_generator import (
     muat_model_hasil_training_facenet,
+    ambil_metadata_model_facenet_aktif,
     ekstrak_embedding_wajah_tahan_tolehan,
     simpan_vektor_embedding_ke_npy,
 )
 from recognition.embedding_matcher import bentuk_centroid_tahan_outlier
 from recognition.euclidean_distance import hitung_jarak_euclidean
+from tahap_02_training_facenet_triplet import pisahkan_tensor_aktor_train_dan_val
 
 
 def kirim_sinyal_reload_ke_yolo_service(url_dasar_service: str = "http://127.0.0.1:8002") -> tuple[bool, str]:
@@ -58,11 +61,11 @@ def buat_database_embedding_referensi(
 ) -> dict:
     """
     Memuat model hasil_training_facenet_aktor.pth (hasil Tahap 02) di GPU RTX 4060,
-    menghitung vektor embedding 512-D ternormalisasi L2 untuk setiap foto wajah asli aktor,
-    serta menyimpannya ke folder python/embeddings/<slug_aktor>/<image_id>.npy dan manifest.json
-    untuk digunakan oleh evaluasi Tahap 04 maupun pengenalan kamera real-time.
+    menghitung vektor embedding ternormalisasi L2 (ensemble asli + flip horizontal setelah normalisasi)
+    untuk setiap foto wajah asli aktor, serta menyimpannya ke folder python/embeddings/<slug_aktor>/<image_id>.npy.
+    Mencatat metadata train_files, val_files, research_files, model_signature (SHA-256 file .pth final),
+    dan preprocessing_signature di dalam python/embeddings/manifest.json.
     """
-    # Mengaktifkan mode output Jupyter unlimited sebelum mengekstrak seluruh vektor embedding referensi 512-D
     konfig.aktifkan_output_notebook_unlimited()
     konfig.pastikan_semua_folder_tersedia()
     path_manifest_crop = konfig.FOLDER_CROP_WAJAH_160X160 / "manifest_preprocessing_wajah.json"
@@ -74,13 +77,24 @@ def buat_database_embedding_referensi(
 
     _, _, info_perangkat_gpu = konfig.pilih_perangkat_gpu_rtx_wajib(wajib_cuda=True)
     model_facenet = muat_model_hasil_training_facenet(path_bobot_facenet)
+    meta_model = ambil_metadata_model_facenet_aktif(path_bobot_facenet)
+    dimensi_aktif = int(meta_model["dimensi_embedding"])
+
     manifest_crop = json.loads(path_manifest_crop.read_text(encoding="utf-8"))
+    preprocessing_sig = str(manifest_crop.get("preprocessing_signature") or PREPROCESSING_SIGNATURE_AKTIF)
+
+    # Mengambil pembagian image_id train dan val yang sama persis dengan Tahap 01 & Tahap 02 (tanpa membagi ulang)
+    peta_train_aktor, peta_val_aktor, _, _ = pisahkan_tensor_aktor_train_dan_val(manifest_crop)
 
     print("=" * 78)
-    print("  TAHAP 03: EKSTRAKSI DATABASE EMBEDDING REFERENSI 512-D (FACENET)")
+    print(f"  TAHAP 03: EKSTRAKSI DATABASE EMBEDDING REFERENSI {dimensi_aktif}-D (FACENET)")
     print("=" * 78)
     print(f"[*] Perangkat Komputasi GPU     : {info_perangkat_gpu['nama_gpu']}")
     print(f"[*] Bobot FaceNet Digunakan     : {path_bobot_facenet}")
+    print(
+        f"[*] Identitas & Fingerprint     : {meta_model['arsitektur']} (v{meta_model['checkpoint_version']}) | "
+        f"Model Sig = {meta_model['model_signature']} | Preproc Sig = {preprocessing_sig}"
+    )
     print(f"[*] Folder Tujuan Embedding     : {konfig.FOLDER_EMBEDDING_PRODUKSI}")
 
     # Membersihkan folder embedding lama (kecuali .gitkeep) sebelum menulis vektor hasil model baru
@@ -95,11 +109,22 @@ def buat_database_embedding_referensi(
     waktu_mulai = time.time()
     peta_manifest_produksi: dict[str, dict] = {}
     total_vektor_tersimpan = 0
+    total_vektor_train = 0
+    total_vektor_val = 0
     daftar_peringatan_outlier: list[str] = []
 
     for slug_aktor, info_aktor in sorted(manifest_crop.get("aktor", {}).items()):
-        daftar_file_npy_aktor = []
+        if slug_aktor not in konfig.PETA_SLUG_AKTOR_TARGET_RESMI:
+            continue
+
+        set_id_train_slug = set(peta_train_aktor.get(slug_aktor, {}).keys())
+        set_id_val_slug = set(peta_val_aktor.get(slug_aktor, {}).keys())
+
+        daftar_file_npy_aktor: list[str] = []
+        daftar_file_train_aktor: list[str] = []
+        daftar_file_val_aktor: list[str] = []
         daftar_vektor_aktor_ini: list[tuple[str, np.ndarray]] = []
+
         folder_aktor_embedding = konfig.FOLDER_EMBEDDING_PRODUKSI / slug_aktor
         folder_aktor_embedding.mkdir(parents=True, exist_ok=True)
 
@@ -109,26 +134,36 @@ def buat_database_embedding_referensi(
                 continue
 
             array_ternormalisasi = np.load(str(path_tensor_npy)).astype(np.float32)
-            # Mengekstrak vektor gabungan asli + flip agar identik 1:1 dengan inferensi kamera web runtime
-            vektor_embedding_512d = ekstrak_embedding_wajah_tahan_tolehan(
+            # Mengekstrak vektor gabungan asli + flip setelah normalisasi agar identik 1:1 dengan evaluasi dan kamera live
+            vektor_embedding = ekstrak_embedding_wajah_tahan_tolehan(
                 array_ternormalisasi,
                 model_facenet_aktif=model_facenet,
                 sudah_ternormalisasi=True,
             )
 
-            # Memvalidasi integritas matematis vektor 512-D sebelum disimpan ke penyimpanan produksi
-            if vektor_embedding_512d.shape != (konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,):
-                raise ValueError(f"Dimensi vektor tidak sesuai: {vektor_embedding_512d.shape}")
-            if np.isnan(vektor_embedding_512d).any() or np.isinf(vektor_embedding_512d).any():
-                raise ValueError(f"Vektor mengandung NaN/Inf pada sampel {path_tensor_npy.name}")
+            if vektor_embedding.shape != (dimensi_aktif,):
+                raise ValueError(
+                    f"Dimensi vektor tidak sesuai ({vektor_embedding.shape} vs {(dimensi_aktif,)})"
+                )
 
             id_gambar = str(item_sampel.get("image_id") or indeks_sampel)
+            split_sampel = item_sampel.get("split")
+            if split_sampel not in {"train", "val"}:
+                split_sampel = "val" if id_gambar in set_id_val_slug and id_gambar not in set_id_train_slug else "train"
+
             nama_file_npy = f"{id_gambar}.npy"
             path_tujuan_npy = folder_aktor_embedding / nama_file_npy
-            simpan_vektor_embedding_ke_npy(vektor_embedding_512d, path_tujuan_npy)
+            simpan_vektor_embedding_ke_npy(vektor_embedding, path_tujuan_npy)
 
             daftar_file_npy_aktor.append(nama_file_npy)
-            daftar_vektor_aktor_ini.append((nama_file_npy, vektor_embedding_512d))
+            if split_sampel == "val":
+                daftar_file_val_aktor.append(nama_file_npy)
+                total_vektor_val += 1
+            else:
+                daftar_file_train_aktor.append(nama_file_npy)
+                total_vektor_train += 1
+
+            daftar_vektor_aktor_ini.append((nama_file_npy, vektor_embedding))
             total_vektor_tersimpan += 1
 
         if len(daftar_vektor_aktor_ini) >= 4:
@@ -141,18 +176,30 @@ def buat_database_embedding_referensi(
                     )
 
         if daftar_file_npy_aktor:
+            semua_urut = sorted(daftar_file_npy_aktor)
             peta_manifest_produksi[slug_aktor] = {
-                "actor_id": info_aktor.get("actor_id", 0),
-                "full_name": info_aktor.get("full_name", slug_aktor.replace("_", " ").title()),
+                "actor_id": konfig.PETA_ID_AKTOR_TARGET_RESMI[slug_aktor],
+                "full_name": konfig.PETA_SLUG_AKTOR_TARGET_RESMI[slug_aktor],
                 "slug": slug_aktor,
-                "files": sorted(daftar_file_npy_aktor),
+                "files": semua_urut,
+                "train_files": sorted(daftar_file_train_aktor),
+                "val_files": sorted(daftar_file_val_aktor),
+                "research_files": semua_urut,
+                "camp_files": [],
             }
 
     isi_manifest_produksi = {
         "actors": peta_manifest_produksi,
-        "embedding_dim": konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
+        "embedding_dim": dimensi_aktif,
+        "arsitektur": meta_model["arsitektur"],
+        "checkpoint_version": meta_model["checkpoint_version"],
+        "model_signature": meta_model["model_signature"],
+        "preprocessing_signature": preprocessing_sig,
         "model_source": str(path_bobot_facenet),
         "pretrained_used": False,
+        "total_embeddings": total_vektor_tersimpan,
+        "total_train_embeddings": total_vektor_train,
+        "total_val_embeddings": total_vektor_val,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI.write_text(
@@ -166,7 +213,14 @@ def buat_database_embedding_referensi(
     ringkasan_ekstraksi_embedding = {
         "status": "berhasil",
         "jumlah_aktor_terdaftar": len(peta_manifest_produksi),
+        "dimensi_embedding": dimensi_aktif,
+        "arsitektur": meta_model["arsitektur"],
+        "checkpoint_version": meta_model["checkpoint_version"],
+        "model_signature": meta_model["model_signature"],
+        "preprocessing_signature": preprocessing_sig,
         "total_vektor_embedding_512d": total_vektor_tersimpan,
+        "total_vektor_train": total_vektor_train,
+        "total_vektor_val": total_vektor_val,
         "path_folder_embedding": str(konfig.FOLDER_EMBEDDING_PRODUKSI),
         "path_manifest_json": str(konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI),
         "service_reload_aktif": berhasil_reload,
@@ -175,7 +229,10 @@ def buat_database_embedding_referensi(
     }
 
     print(f"[OK] Total aktor memiliki embedding : {len(peta_manifest_produksi)} aktor")
-    print(f"[OK] Total file .npy 512-D disimpan : {total_vektor_tersimpan} file")
+    print(
+        f"[OK] Total file .npy disimpan       : {total_vektor_tersimpan} file "
+        f"(Train Gallery = {total_vektor_train}, Val Probe = {total_vektor_val})"
+    )
     print(f"[OK] File manifest.json ditulis ke  : {konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI}")
     print(f"[*] Status sinkronisasi runtime     : {pesan_reload}")
     if daftar_peringatan_outlier:

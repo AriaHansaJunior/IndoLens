@@ -122,17 +122,81 @@ DAFTAR_KANDIDAT_TUNING_YOLO = [
 #    dan kecepatan inferensi kamera real-time (tidak membebani memori GPU seperti 224x224 atau 512x512).
 UKURAN_RESOLUSI_WAJAH_FACENET = (160, 160)
 RASIO_MARGIN_CROP_WAJAH = 0.08
+UKURAN_MINIMUM_BBOX_WAJAH_YOLO = 48
+RASIO_SPLIT_TRAIN_FACENET = 0.80
 
-# Mengatur hyperparameter pelatihan FaceNet & Triplet Loss dari Epoch 0 beserta Early Stopping
+# Mengatur hyperparameter pelatihan FaceNet & Triplet Loss 2-Jalur dari Epoch 0 beserta Early Stopping
 DIMENSI_VEKTOR_EMBEDDING_FACENET = 512
-BATAS_MARGIN_TRIPLET_LOSS = 0.50
+BATAS_MARGIN_TRIPLET_LOSS = 0.38
+BATAS_MARGIN_TRIPLET_RANDOM = 0.48
+BOBOT_LOSS_TRIPLET_RANDOM = 0.85
 JUMLAH_EPOCH_TRAINING_FACENET = 60
 BATAS_PATIENCE_EARLY_STOPPING_FACENET = 12
-UKURAN_BATCH_TRIPLET_FACENET = 16
+JUMLAH_AKTOR_PER_BATCH_PK = 7
+JUMLAH_FOTO_PER_AKTOR_TRAIN = 3
+JUMLAH_FOTO_PER_AKTOR_VAL = 2
+JUMLAH_INDIVIDU_RANDOM_PER_BATCH = 24
+UKURAN_BATCH_TRIPLET_FACENET = (JUMLAH_AKTOR_PER_BATCH_PK * JUMLAH_FOTO_PER_AKTOR_TRAIN) + JUMLAH_INDIVIDU_RANDOM_PER_BATCH
+JUMLAH_LANGKAH_TRAIN_PER_EPOCH = 24
+JUMLAH_LANGKAH_VAL_PER_EPOCH = 10
 LAJU_BELAJAR_AWAL_FACENET = 0.0005
 WEIGHT_DECAY_FACENET = 0.0001
-BATAS_AMBANG_JARAK_AWAL = 0.85
+BATAS_AMBANG_JARAK_AWAL = 0.46
 LABEL_WAJAH_TIDAK_DIKENALI = "Unknown"
+
+# Menetapkan allowlist resmi 7 identitas aktor target aktif IndoLens sesuai kolom actors.full_name tanpa alias
+DAFTAR_AKTOR_TARGET_RESMI = (
+    "Bayu Eko Moektito",
+    "Brandon Salim",
+    "Iko Uwais",
+    "Joshua Suherman",
+    "Reza Rahadian",
+    "Tutus Thomson",
+    "Yudha Keling",
+)
+
+PETA_SLUG_AKTOR_TARGET_RESMI = {
+    "bayu_eko_moektito": "Bayu Eko Moektito",
+    "brandon_salim": "Brandon Salim",
+    "iko_uwais": "Iko Uwais",
+    "joshua_suherman": "Joshua Suherman",
+    "reza_rahadian": "Reza Rahadian",
+    "tutus_thomson": "Tutus Thomson",
+    "yudha_keling": "Yudha Keling",
+}
+
+PETA_ID_AKTOR_TARGET_RESMI = {
+    "bayu_eko_moektito": 1,
+    "brandon_salim": 2,
+    "iko_uwais": 3,
+    "joshua_suherman": 4,
+    "reza_rahadian": 5,
+    "tutus_thomson": 6,
+    "yudha_keling": 7,
+}
+
+
+def ambil_nama_resmi_aktor_target(nama_atau_slug: str) -> str | None:
+    """
+    Memvalidasi dan mengembalikan actors.full_name resmi hanya jika input termasuk dalam 7 aktor target aktif.
+    Menolak seluruh nama panggung/alias serta identitas non-target lama.
+    """
+    import re
+
+    if not nama_atau_slug:
+        return None
+    teks_strip = str(nama_atau_slug).strip()
+    for nama_resmi in DAFTAR_AKTOR_TARGET_RESMI:
+        if teks_strip.lower() == nama_resmi.lower():
+            return nama_resmi
+    teks_tanpa_id = re.sub(r"^\d+[-_]+", "", teks_strip)
+    slug_uji = re.sub(r"[^a-zA-Z0-9]+", "_", teks_tanpa_id).lower().strip("_")
+    return PETA_SLUG_AKTOR_TARGET_RESMI.get(slug_uji)
+
+
+def apakah_aktor_target_resmi(nama_atau_slug: str) -> bool:
+    """Memeriksa apakah identitas termasuk dalam allowlist 7 aktor target aktif."""
+    return ambil_nama_resmi_aktor_target(nama_atau_slug) is not None
 
 
 def pastikan_semua_folder_tersedia():

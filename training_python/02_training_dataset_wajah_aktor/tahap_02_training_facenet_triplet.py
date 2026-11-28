@@ -1,5 +1,6 @@
-"""Tahap 02 (Dataset Aktor): Pelatihan JaringanFaceNet dari Epoch 0 dengan Online Hard-Triplet, Diskriminasi Instance Unknown, Negatif Kacamata/Struktur, dan Dekorasi Dimensi di GPU RTX 4060."""
+"""Tahap 02 (Dataset Aktor): Pelatihan JaringanFaceNet Dual Spatial Pooling dari Epoch 0 dengan Triplet Margin Loss 2-Jalur (Antar-Aktor & Open-Set Random) dan PK Shuffle Queue di GPU RTX 4060."""
 
+import hashlib
 import json
 import random
 import sys
@@ -7,8 +8,6 @@ import time
 from pathlib import Path
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 # Menambahkan root proyek, folder training_python, dan folder python ke sys.path untuk eksekusi Jupyter Notebook
 FOLDER_SUBMODUL_INI = Path(__file__).resolve().parent
@@ -19,6 +18,7 @@ for path_tambahan in [FOLDER_ROOT, FOLDER_TRAINING_PYTHON, FOLDER_SUBMODUL_INI, 
         sys.path.insert(0, str(path_tambahan))
 
 import konfigurasi_training as konfig
+from config.dataset import PREPROCESSING_SIGNATURE_AKTIF
 from facenet.arsitektur_facenet_manual import (
     JaringanFaceNet,
     FungsiTripletMarginLoss,
@@ -45,7 +45,7 @@ def muat_kelas_progress_bar_training():
 def muat_tensor_npy_ke_chw(path_file_npy: str | Path) -> torch.Tensor:
     """
     Membaca file array piksel wajah 160x160x3 ternormalisasi (.npy) dari folder crop_wajah_160x160
-    dan mengubah dimensinya menjadi tensor PyTorch [3, 160, 160].
+    dan mengubah dimensinya tepat satu kali dari HWC menjadi tensor PyTorch CHW [3, 160, 160].
     """
     array_hwc = np.load(str(path_file_npy)).astype(np.float32)
     if array_hwc.ndim == 3 and array_hwc.shape[2] == 3:
@@ -53,306 +53,62 @@ def muat_tensor_npy_ke_chw(path_file_npy: str | Path) -> torch.Tensor:
     return torch.from_numpy(array_hwc).float()
 
 
-def buat_sampel_negatif_sintetis(tensor_anchor_chw: torch.Tensor, generator_acak: random.Random) -> torch.Tensor:
+def hitung_model_signature_file(path_file_bobot: Path) -> str:
     """
-    Membentuk tensor negatif pembanding secara matematis (rotasi 180 derajat, inversi kontras, dan pengacakan blok)
-    hanya apabila di dalam folder dataset baru tersedia 1 aktor dan folder wajah_orang_random masih kosong.
+    Menghitung fingerprint SHA-256 lengkap (64 karakter heksadesimal) dari file bobot .pth final di disk
+    sebagai identitas unik checkpoint untuk memvalidasi sinkronisasi terhadap gallery .npy.
     """
-    tensor_neg = torch.flip(tensor_anchor_chw, dims=[1, 2]).clone()
-    tensor_neg = -tensor_neg
-    shift_piksel = generator_acak.randint(25, 80)
-    tensor_neg = torch.roll(tensor_neg, shifts=(shift_piksel, shift_piksel), dims=(1, 2))
-    return tensor_neg
+    if not path_file_bobot.exists():
+        return ""
+    penghitung_sha = hashlib.sha256()
+    with open(path_file_bobot, "rb") as file_baca:
+        for potongan in iter(lambda: file_baca.read(65536), b""):
+            penghitung_sha.update(potongan)
+    return penghitung_sha.hexdigest()
 
 
-def buat_negatif_kacamata_dan_struktur_sintetis(
-    tensor_wajah_1: torch.Tensor,
-    tensor_wajah_2: torch.Tensor,
-    generator_acak: random.Random,
-) -> torch.Tensor:
-    """
-    Membentuk sampel Hard Negative biometrik dengan menggabungkan area mata/kacamata dan area rahang/mulut
-    yang berbeda serta menambahkan bingkai kacamata sintetis pada citra wajah.
-    Mencegah jaringan menyamakan dua orang berbeda hanya karena kemiripan warna kulit atau bentuk rahang.
-    """
-    negatif_baru = tensor_wajah_1.clone()
-    _, tinggi, lebar = negatif_baru.shape
-
-    # Menukar bagian atas (mata/alis) atau bagian bawah (hidung/mulut/dagu) dengan wajah identitas lain
-    batas_potong_y = generator_acak.randint(int(tinggi * 0.42), int(tinggi * 0.56))
-    if generator_acak.random() < 0.50:
-        negatif_baru[:, :batas_potong_y, :] = tensor_wajah_2[:, :batas_potong_y, :]
-    else:
-        negatif_baru[:, batas_potong_y:, :] = tensor_wajah_2[:, batas_potong_y:, :]
-
-    # Menggambar bingkai kacamata sintetis beserta jembatan hidung dan pantulan lensa
-    y_atas = generator_acak.randint(int(tinggi * 0.28), int(tinggi * 0.34))
-    y_bawah = min(tinggi - 4, y_atas + generator_acak.randint(26, 36))
-    x_kiri_1, x_kanan_1 = int(lebar * 0.12), int(lebar * 0.44)
-    x_kiri_2, x_kanan_2 = int(lebar * 0.56), int(lebar * 0.88)
-    tebal_bingkai = generator_acak.randint(2, 4)
-    nilai_bingkai = float(generator_acak.choice([-1.8, -1.4, 1.5, 1.9]))
-
-    for x_a, x_b in [(x_kiri_1, x_kanan_1), (x_kiri_2, x_kanan_2)]:
-        negatif_baru[:, y_atas : y_atas + tebal_bingkai, x_a:x_b] = nilai_bingkai
-        negatif_baru[:, y_bawah - tebal_bingkai : y_bawah, x_a:x_b] = nilai_bingkai
-        negatif_baru[:, y_atas:y_bawah, x_a : x_a + tebal_bingkai] = nilai_bingkai
-        negatif_baru[:, y_atas:y_bawah, x_b - tebal_bingkai : x_b] = nilai_bingkai
-        # Menambahkan efek bias pantulan lensa kacamata
-        negatif_baru[:, y_atas + tebal_bingkai : y_bawah - tebal_bingkai, x_a + tebal_bingkai : x_b - tebal_bingkai] *= 0.82
-        negatif_baru[:, y_atas + tebal_bingkai + 3 : y_atas + tebal_bingkai + 7, x_a + 6 : x_b - 8] += 0.95
-
-    # Menggambar jembatan penghubung kacamata di atas pangkal hidung
-    y_jembatan = (y_atas + y_bawah) // 2
-    negatif_baru[:, y_jembatan - 1 : y_jembatan + 2, x_kanan_1:x_kiri_2] = nilai_bingkai
-    return negatif_baru
-
-
-class LapisanKlasifikasiCosine(nn.Module):
-    """
-    Menyediakan prototipe pusat kelas aktor berbasis CosFace serta fungsi penolakan open-set
-    agar seluruh sampel Unknown dan Hard Negative berada jauh dari seluruh 12 prototipe aktor.
-    """
-
-    def __init__(
-        self,
-        dimensi_embedding: int,
-        jumlah_kelas_aktor: int,
-        skala_logit: float = 10.0,
-        margin_kosine: float = 0.10,
-    ):
-        super().__init__()
-        self.skala_logit = float(skala_logit)
-        self.margin_kosine = float(margin_kosine)
-        self.bobot_kelas = nn.Parameter(torch.empty(jumlah_kelas_aktor, dimensi_embedding))
-        nn.init.xavier_uniform_(self.bobot_kelas)
-
-    def forward(self, vektor_embedding_l2: torch.Tensor, label_kelas: torch.Tensor) -> torch.Tensor:
-        bobot_ternormalisasi = F.normalize(self.bobot_kelas, p=2, dim=1)
-        kosine_mentah = F.linear(vektor_embedding_l2, bobot_ternormalisasi).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
-        masker_one_hot = F.one_hot(label_kelas, num_classes=self.bobot_kelas.size(0)).float()
-        kosine_bermargin = kosine_mentah - (masker_one_hot * self.margin_kosine)
-        return kosine_bermargin * self.skala_logit
-
-    def hitung_loss_tarik_prototipe(
-        self,
-        vektor_aktor_l2: torch.Tensor,
-        label_kelas: torch.Tensor,
-        batas_jarak_target: float = 0.28,
-    ) -> torch.Tensor:
-        """
-        Menarik seluruh foto berbeda milik aktor yang sama agar berkumpul rapat di sekitar
-        satu vektor prototipe pusat kelas aktor (jarak Euclidean <= batas_jarak_target).
-        """
-        if vektor_aktor_l2.numel() == 0:
-            return vektor_aktor_l2.new_tensor(0.0)
-        bobot_ternormalisasi = F.normalize(self.bobot_kelas, p=2, dim=1)
-        prototipe_target = bobot_ternormalisasi[label_kelas]
-        jarak_ke_pusat = torch.norm(vektor_aktor_l2 - prototipe_target, p=2, dim=1)
-        return (jarak_ke_pusat.pow(2).mean() * 1.5) + (F.relu(jarak_ke_pusat - float(batas_jarak_target)).pow(2).mean() * 4.0)
-
-    def hitung_penalti_tolak_unknown(
-        self,
-        vektor_unknown_l2: torch.Tensor,
-        batas_kosine_maksimum: float = 0.12,
-    ) -> torch.Tensor:
-        """
-        Menghukum sampel Unknown atau Hard Negative apabila kemiripan kosinus terhadap salah satu
-        prototipe aktor melebihi batas_kosine_maksimum (mendorong jarak Euclidean >= 1.32).
-        """
-        if vektor_unknown_l2.numel() == 0:
-            return vektor_unknown_l2.new_tensor(0.0)
-        bobot_ternormalisasi = F.normalize(self.bobot_kelas, p=2, dim=1)
-        matriks_kosine = F.linear(vektor_unknown_l2, bobot_ternormalisasi)
-        kosine_terdekat, _ = torch.max(matriks_kosine, dim=1)
-        pelanggaran_batas = F.relu(kosine_terdekat - float(batas_kosine_maksimum))
-        return (pelanggaran_batas.pow(2).mean()) * 14.0
-
-
-def hitung_penalti_dekorasi_dimensi(vektor_batch: torch.Tensor) -> torch.Tensor:
-    """
-    Menghitung penalti korelasi antar-dimensi (berbasis matriks korelasi ternormalisasi agar bebas skala)
-    serta penalti lantai variansi per dimensi untuk mencegah embedding 512-D kolaps menjadi subruang sempit.
-    """
-    jumlah_sampel, dimensi_fitur = vektor_batch.shape
-    if jumlah_sampel <= 2:
-        return vektor_batch.new_tensor(0.0)
-
-    vektor_terpusat = vektor_batch - vektor_batch.mean(dim=0, keepdim=True)
-    variansi_per_dimensi = (vektor_terpusat.pow(2).sum(dim=0)) / float(jumlah_sampel - 1)
-    std_per_dimensi = torch.sqrt(variansi_per_dimensi.clamp(min=1e-7))
-
-    # Menghitung matriks korelasi Pearson antar-512 dimensi supaya penalti off-diagonal efektif di skala [-1, 1]
-    kolom_standar = vektor_terpusat / std_per_dimensi.unsqueeze(0)
-    matriks_korelasi = (kolom_standar.T @ kolom_standar) / float(jumlah_sampel - 1)
-    diagonal_korelasi = torch.diag(torch.diag(matriks_korelasi))
-    korelasi_off_diagonal = matriks_korelasi - diagonal_korelasi
-    penalti_korelasi = korelasi_off_diagonal.pow(2).mean()
-
-    target_std_minimum = 1.0 / float(np.sqrt(dimensi_fitur))
-    penalti_variansi_lantai = F.relu(target_std_minimum - std_per_dimensi).pow(2).mean() * float(dimensi_fitur)
-    penalti_dominasi_puncak = F.relu(std_per_dimensi.max() - (3.5 * target_std_minimum))
-
-    return (penalti_korelasi * 12.0) + (penalti_variansi_lantai * 1.5) + (penalti_dominasi_puncak * 1.0)
-
-
-def hitung_loss_uniformitas_hypersphere(
-    vektor_batch: torch.Tensor,
-    label_batch: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Menjaga seluruh identitas unik dalam batch tersebar merata pada permukaan hypersphere 512-D
-    (Wang-Isola hyperspherical uniformity loss) sehingga vektor wajah baru tidak menumpuk pada satu arah aktor saja.
-    """
-    label_unik = torch.unique(label_batch)
-    perwakilan_identitas = []
-    for nilai_label in label_unik:
-        masker_id = label_batch == nilai_label
-        pusat_id = F.normalize(vektor_batch[masker_id].mean(dim=0, keepdim=True), p=2, dim=1)
-        perwakilan_identitas.append(pusat_id)
-
-    if len(perwakilan_identitas) < 3:
-        return vektor_batch.new_tensor(0.0)
-
-    matriks_pusat = torch.cat(perwakilan_identitas, dim=0)
-    jarak_kuadrat = torch.cdist(matriks_pusat, matriks_pusat, p=2.0).pow(2)
-    masker_bukan_diagonal = ~torch.eye(
-        matriks_pusat.size(0),
-        dtype=torch.bool,
-        device=vektor_batch.device,
-    )
-    jarak_pasangan = jarak_kuadrat[masker_bukan_diagonal]
-    return torch.log(torch.mean(torch.exp(-2.0 * jarak_pasangan)) + 1e-6)
-
-
-def augmentasi_tensor_wajah_realtime(tensor_batch_chw: torch.Tensor) -> torch.Tensor:
-    """
-    Menerapkan augmentasi realistis langsung di GPU (flip horizontal, geser tone warna RGB ringan,
-    variasi kontras/cahaya/kompresi highlight mirip pantulan layar laptop, rotasi affine +-7 derajat,
-    skala crop 88-100%, variasi resolusi 44-128px mirip kamera HP, serta normalisasi ulang statistik piksel).
-    """
-    hasil_aug = tensor_batch_chw.clone()
-    jumlah_batch, jumlah_kanal, tinggi_gbr, lebar_gbr = hasil_aug.shape
-    perangkat = hasil_aug.device
-
-    masker_flip = torch.rand(jumlah_batch, device=perangkat) < 0.50
-    if masker_flip.any():
-        hasil_aug[masker_flip] = torch.flip(hasil_aug[masker_flip], dims=[3])
-
-    # Memvariasikan kontras, kecerahan, dan suhu warna per kanal RGB (simulasi pencahayaan ruangan vs layar)
-    skala_kontras = torch.empty((jumlah_batch, 1, 1, 1), device=perangkat).uniform_(0.74, 1.26)
-    skala_kanal_rgb = torch.empty((jumlah_batch, jumlah_kanal, 1, 1), device=perangkat).uniform_(0.90, 1.10)
-    geser_cahaya = torch.empty((jumlah_batch, 1, 1, 1), device=perangkat).uniform_(-0.18, 0.20)
-    hasil_aug = (hasil_aug * skala_kontras * skala_kanal_rgb) + geser_cahaya
-
-    # Mensimulasikan layar hitam-putih / desaturasi warna (25% peluang) agar jaringan fokus pada geometri wajah, bukan bias warna kulit/monitor
-    masker_desaturasi = torch.rand(jumlah_batch, 1, 1, 1, device=perangkat) < 0.25
-    luminansi_rata = hasil_aug.mean(dim=1, keepdim=True).expand_as(hasil_aug)
-    hasil_aug = torch.where(masker_desaturasi, luminansi_rata, hasil_aug)
-
-    # Mensimulasikan pantulan/overexposure lembut ketika kamera merekam layar laptop terang
-    masker_glare = torch.rand(jumlah_batch, 1, 1, 1, device=perangkat) < 0.30
-    area_terang = torch.where(hasil_aug > 0.45, 0.45 + ((hasil_aug - 0.45) * 0.50), hasil_aug) + 0.14
-    hasil_aug = torch.where(masker_glare, area_terang, hasil_aug)
-
-    hasil_aug = hasil_aug + (torch.randn_like(hasil_aug) * 0.04)
-
-    for indeks_item in range(jumlah_batch):
-        if torch.rand(1, device=perangkat).item() < 0.45:
-            sudut_rad = float(torch.empty(1, device=perangkat).uniform_(-0.12, 0.12).item())
-            skala_affine = float(torch.empty(1, device=perangkat).uniform_(0.92, 1.04).item())
-            cos_a = float(np.cos(sudut_rad)) / skala_affine
-            sin_a = float(np.sin(sudut_rad)) / skala_affine
-            matriks_theta = torch.tensor(
-                [[[cos_a, -sin_a, 0.0], [sin_a, cos_a, 0.0]]],
-                dtype=hasil_aug.dtype,
-                device=perangkat,
-            )
-            grid_affine = F.affine_grid(matriks_theta, size=(1, jumlah_kanal, tinggi_gbr, lebar_gbr), align_corners=False)
-            hasil_aug[indeks_item : indeks_item + 1] = F.grid_sample(
-                hasil_aug[indeks_item : indeks_item + 1],
-                grid_affine,
-                mode="bilinear",
-                padding_mode="border",
-                align_corners=False,
-            )
-
-        if torch.rand(1, device=perangkat).item() < 0.50:
-            rasio_crop = float(torch.empty(1, device=perangkat).uniform_(0.86, 1.00).item())
-            ukuran_potong = max(120, int(round(tinggi_gbr * rasio_crop)))
-            maks_geser = max(1, tinggi_gbr - ukuran_potong + 1)
-            geser_y = int(torch.randint(0, maks_geser, (1,), device=perangkat).item())
-            geser_x = int(torch.randint(0, maks_geser, (1,), device=perangkat).item())
-            potongan = hasil_aug[
-                indeks_item : indeks_item + 1,
-                :,
-                geser_y : geser_y + ukuran_potong,
-                geser_x : geser_x + ukuran_potong,
-            ]
-            hasil_aug[indeks_item : indeks_item + 1] = F.interpolate(
-                potongan, size=(tinggi_gbr, lebar_gbr), mode="bilinear", align_corners=False
-            )
-
-        if torch.rand(1, device=perangkat).item() < 0.55:
-            resolusi_turun = int(torch.randint(40, 120, (1,), device=perangkat).item())
-            kecil = F.interpolate(
-                hasil_aug[indeks_item : indeks_item + 1],
-                size=(resolusi_turun, resolusi_turun),
-                mode="bilinear",
-                align_corners=False,
-            )
-            hasil_aug[indeks_item : indeks_item + 1] = F.interpolate(
-                kecil, size=(tinggi_gbr, lebar_gbr), mode="bilinear", align_corners=False
-            )
-
-        if torch.rand(1, device=perangkat).item() < 0.20:
-            ukuran_kotak = int(torch.randint(12, 26, (1,), device=perangkat).item())
-            posisi_y = int(torch.randint(0, max(1, tinggi_gbr - ukuran_kotak), (1,), device=perangkat).item())
-            posisi_x = int(torch.randint(0, max(1, lebar_gbr - ukuran_kotak), (1,), device=perangkat).item())
-            hasil_aug[indeks_item, :, posisi_y : posisi_y + ukuran_kotak, posisi_x : posisi_x + ukuran_kotak] = 0.0
-
-    # Menormalisasi ulang setiap kanal RGB per sampel (dim=(2, 3)) ke mean=0, std=1 agar selaras 1:1 dengan normalisasi_piksel_standar()
-    rata_per_kanal = hasil_aug.mean(dim=(2, 3), keepdim=True)
-    std_per_kanal = hasil_aug.std(dim=(2, 3), unbiased=False, keepdim=True).clamp(min=1e-4)
-    return (hasil_aug - rata_per_kanal) / std_per_kanal
-
-
-def tambang_triplet_online_semihard_dan_unknown(
+def tambang_triplet_online_dua_jalur(
     vektor_batch: torch.Tensor,
     label_batch: torch.Tensor,
     fungsi_loss_triplet_aktor: FungsiTripletMarginLoss,
-    fungsi_loss_triplet_unknown: FungsiTripletMarginLoss,
-    batas_margin_aktor: float,
+    fungsi_loss_triplet_random: FungsiTripletMarginLoss,
+    batas_margin_aktor: float = konfig.BATAS_MARGIN_TRIPLET_LOSS,
+    batas_margin_random: float = konfig.BATAS_MARGIN_TRIPLET_RANDOM,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """
-    Menjalankan Online Cross-Photo Batch-Hard & Semi-Hard Triplet Mining khusus untuk anchor aktor (0 <= label < 1000):
-    - Setiap anchor aktor menarik foto BERBEDA milik aktor yang sama (lintas foto asli, bukan foto yang sama)
-      dan mendorong negatif terberat (Batch-Hard) maupun Semi-Hard dari aktor lain serta orang random.
-    - Tidak pernah membentuk pasangan positif palsu (Photo X vs Flip Photo X) pada sampel orang random
-      agar jaringan tidak mengambil jalan pintas menghafal kemiripan latar/pencahayaan foto tunggal.
+    Menjalankan Online Cross-Photo Triplet Mining dengan 2 jalur negatif yang terpisah secara tegas:
+    1. Jalur Antar-Aktor (0 <= label < 1000):
+       - Anchor = Aktor A, Positive = Aktor A (foto asli berbeda), Negative = 6 Aktor Target Lainnya.
+       - Memilih pasangan Moderately-Hard dan Semi-Hard agar ke-7 klaster identitas aktor terpisah tegas.
+    2. Jalur Open-Set Random (label >= 1000):
+       - Anchor = Aktor A, Positive = Aktor A (foto asli berbeda), Negative = Wajah Orang Random.
+       - Memilih pasangan Semi-Hard dan Moderately-Hard (tidak hanya bergantung pada 1 outlier argmin tunggal)
+         agar wajah orang asing ditolak keluar dari wilayah klaster ketujuh aktor.
     """
     matriks_jarak = torch.cdist(vektor_batch, vektor_batch, p=2.0)
     indeks_aktor = torch.where((label_batch >= 0) & (label_batch < 1000))[0]
-    indeks_non_aktor = torch.where((label_batch >= 1000) | (label_batch < 0))[0]
+    indeks_random = torch.where((label_batch >= 1000) | (label_batch < 0))[0]
 
-    daftar_anchor_idx: list[int] = []
-    daftar_pos_idx: list[int] = []
-    daftar_neg_idx: list[int] = []
+    daftar_anchor_aktor_idx: list[int] = []
+    daftar_pos_aktor_idx: list[int] = []
+    daftar_neg_aktor_idx: list[int] = []
 
-    daftar_anchor_unk_idx: list[int] = []
-    daftar_pos_unk_idx: list[int] = []
-    daftar_neg_unk_idx: list[int] = []
+    daftar_anchor_rand_idx: list[int] = []
+    daftar_pos_rand_idx: list[int] = []
+    daftar_neg_rand_idx: list[int] = []
 
     jumlah_anchor_valid = 0
     jumlah_anchor_ketat_benar = 0
-    akumulasi_d_pos_hard = 0.0
-    akumulasi_d_neg_hard = 0.0
+    akumulasi_d_pos = 0.0
+    akumulasi_d_neg_aktor = 0.0
+    akumulasi_d_neg_random = 0.0
 
     for idx_a_tensor in indeks_aktor:
         idx_a = int(idx_a_tensor.item())
         label_a = int(label_batch[idx_a].item())
 
-        masker_pos = (label_batch == label_a)
+        # Mencari seluruh kandidat positif milik aktor yang sama (diambil dari image_id berbeda dalam batch)
+        masker_pos = label_batch == label_a
         masker_pos[idx_a] = False
         kandidat_pos = torch.where(masker_pos)[0]
         if kandidat_pos.numel() == 0:
@@ -360,54 +116,87 @@ def tambang_triplet_online_semihard_dan_unknown(
 
         jarak_ke_pos = matriks_jarak[idx_a, kandidat_pos]
         urutan_pos = torch.argsort(jarak_ke_pos, descending=True)
-        idx_p_hard = int(kandidat_pos[int(urutan_pos[0].item())].item())
-        nilai_d_pos_hard = float(jarak_ke_pos[int(urutan_pos[0].item())].item())
+        idx_p_utama = int(kandidat_pos[int(urutan_pos[0].item())].item())
+        nilai_d_pos_utama = float(jarak_ke_pos[int(urutan_pos[0].item())].item())
 
-        masker_neg = (label_batch != label_a)
-        kandidat_neg = torch.where(masker_neg)[0]
-        if kandidat_neg.numel() == 0:
-            continue
-
-        jarak_ke_neg = matriks_jarak[idx_a, kandidat_neg]
-        urutan_neg = torch.argsort(jarak_ke_neg, descending=False)
-        idx_n_hard = int(kandidat_neg[int(urutan_neg[0].item())].item())
-        nilai_d_neg_hard = float(jarak_ke_neg[int(urutan_neg[0].item())].item())
-
-        jumlah_anchor_valid += 1
-        akumulasi_d_pos_hard += nilai_d_pos_hard
-        akumulasi_d_neg_hard += nilai_d_neg_hard
-        if nilai_d_pos_hard < nilai_d_neg_hard:
-            jumlah_anchor_ketat_benar += 1
-
-        # Triplet 1 (Batch-Hard): positif lintas-foto terjauh vs negatif terdekat mutlak (wajib didorong!)
-        daftar_anchor_idx.append(idx_a)
-        daftar_pos_idx.append(idx_p_hard)
-        daftar_neg_idx.append(idx_n_hard)
-
-        # Triplet 2 (Moderately-Hard / Semi-Hard): positif kedua vs negatif semi-hard atau negatif terberat kedua
         idx_p_kedua = int(kandidat_pos[int(urutan_pos[min(1, len(urutan_pos) - 1)].item())].item())
         nilai_d_pos_kedua = float(jarak_ke_pos[int(urutan_pos[min(1, len(urutan_pos) - 1)].item())].item())
-        masker_semihard = (jarak_ke_neg > nilai_d_pos_kedua) & (jarak_ke_neg < (nilai_d_pos_kedua + batas_margin_aktor))
-        if masker_semihard.any():
-            kandidat_sh = kandidat_neg[masker_semihard]
-            jarak_sh = jarak_ke_neg[masker_semihard]
-            idx_n_kedua = int(kandidat_sh[int(torch.argmin(jarak_sh).item())].item())
-        else:
-            idx_n_kedua = int(kandidat_neg[int(urutan_neg[min(1, len(urutan_neg) - 1)].item())].item())
 
-        daftar_anchor_idx.append(idx_a)
-        daftar_pos_idx.append(idx_p_kedua)
-        daftar_neg_idx.append(idx_n_kedua)
+        # JALUR 1: Negatif Antar-Aktor (murni dari 6 aktor target lainnya, tidak mencampur sampel random)
+        masker_neg_aktor = (label_batch >= 0) & (label_batch < 1000) & (label_batch != label_a)
+        kandidat_neg_aktor = torch.where(masker_neg_aktor)[0]
+        nilai_d_neg_aktor_terdekat = float("inf")
 
-        # Triplet 3 (Open-Set Unknown Repulsion): positif terberat vs sampel non-aktor (random/kacamata) terdekat
-        if indeks_non_aktor.numel() > 0:
-            jarak_ke_non_aktor = matriks_jarak[idx_a, indeks_non_aktor]
-            idx_non_aktor_terdekat = int(indeks_non_aktor[int(torch.argmin(jarak_ke_non_aktor).item())].item())
-            daftar_anchor_unk_idx.append(idx_a)
-            daftar_pos_unk_idx.append(idx_p_hard)
-            daftar_neg_unk_idx.append(idx_non_aktor_terdekat)
+        if kandidat_neg_aktor.numel() > 0:
+            jarak_ke_neg_aktor = matriks_jarak[idx_a, kandidat_neg_aktor]
+            urutan_neg_aktor = torch.argsort(jarak_ke_neg_aktor, descending=False)
+            idx_n_aktor_1 = int(kandidat_neg_aktor[int(urutan_neg_aktor[0].item())].item())
+            nilai_d_neg_aktor_terdekat = float(jarak_ke_neg_aktor[int(urutan_neg_aktor[0].item())].item())
 
-    if not daftar_anchor_idx:
+            # Pasangan Antar-Aktor 1 (Batch-Hard Antar-Aktor)
+            daftar_anchor_aktor_idx.append(idx_a)
+            daftar_pos_aktor_idx.append(idx_p_utama)
+            daftar_neg_aktor_idx.append(idx_n_aktor_1)
+
+            # Pasangan Antar-Aktor 2 (Semi-Hard / Moderately-Hard Antar-Aktor)
+            masker_sh_aktor = (jarak_ke_neg_aktor > nilai_d_pos_kedua) & (
+                jarak_ke_neg_aktor < (nilai_d_pos_kedua + float(batas_margin_aktor))
+            )
+            if masker_sh_aktor.any():
+                kandidat_sh_a = kandidat_neg_aktor[masker_sh_aktor]
+                jarak_sh_a = jarak_ke_neg_aktor[masker_sh_aktor]
+                idx_n_aktor_2 = int(kandidat_sh_a[int(torch.argmin(jarak_sh_a).item())].item())
+            else:
+                idx_urut_2 = min(1, len(urutan_neg_aktor) - 1)
+                idx_n_aktor_2 = int(kandidat_neg_aktor[int(urutan_neg_aktor[idx_urut_2].item())].item())
+
+            daftar_anchor_aktor_idx.append(idx_a)
+            daftar_pos_aktor_idx.append(idx_p_kedua)
+            daftar_neg_aktor_idx.append(idx_n_aktor_2)
+
+        # JALUR 2: Negatif Open-Set Random (murni dari sampel wajah_orang_random dalam batch)
+        nilai_d_neg_rand_terdekat = float("inf")
+        if indeks_random.numel() > 0:
+            jarak_ke_random = matriks_jarak[idx_a, indeks_random]
+            urutan_neg_rand = torch.argsort(jarak_ke_random, descending=False)
+            nilai_d_neg_rand_terdekat = float(jarak_ke_random[int(urutan_neg_rand[0].item())].item())
+
+            # Memilih negatif random pertama: utamakan semi-hard atau negatif ke-2 terdekat agar tidak mengejar 1 outlier ekstrem
+            masker_sh_rand = (jarak_ke_random > nilai_d_pos_utama) & (
+                jarak_ke_random < (nilai_d_pos_utama + float(batas_margin_random))
+            )
+            if masker_sh_rand.any():
+                kandidat_sh_r = indeks_random[masker_sh_rand]
+                jarak_sh_r = jarak_ke_random[masker_sh_rand]
+                idx_n_rand_1 = int(kandidat_sh_r[int(torch.argmin(jarak_sh_r).item())].item())
+            else:
+                idx_n_rand_1 = int(indeks_random[int(urutan_neg_rand[0].item())].item())
+
+            idx_urut_rand_2 = min(1, len(urutan_neg_rand) - 1)
+            idx_n_rand_2 = int(indeks_random[int(urutan_neg_rand[idx_urut_rand_2].item())].item())
+
+            daftar_anchor_rand_idx.append(idx_a)
+            daftar_pos_rand_idx.append(idx_p_utama)
+            daftar_neg_rand_idx.append(idx_n_rand_1)
+
+            daftar_anchor_rand_idx.append(idx_a)
+            daftar_pos_rand_idx.append(idx_p_kedua)
+            daftar_neg_rand_idx.append(idx_n_rand_2)
+
+        if kandidat_neg_aktor.numel() > 0 or indeks_random.numel() > 0:
+            jumlah_anchor_valid += 1
+            akumulasi_d_pos += nilai_d_pos_utama
+            d_neg_efektif = min(nilai_d_neg_aktor_terdekat, nilai_d_neg_rand_terdekat)
+            akumulasi_d_neg_aktor += (
+                nilai_d_neg_aktor_terdekat if nilai_d_neg_aktor_terdekat != float("inf") else d_neg_efektif
+            )
+            akumulasi_d_neg_random += (
+                nilai_d_neg_rand_terdekat if nilai_d_neg_rand_terdekat != float("inf") else d_neg_efektif
+            )
+            if nilai_d_pos_utama < d_neg_efektif:
+                jumlah_anchor_ketat_benar += 1
+
+    if not daftar_anchor_aktor_idx and not daftar_anchor_rand_idx:
         nol_tensor = vektor_batch.new_tensor(0.0)
         return nol_tensor, nol_tensor, {
             "rata_jarak_positif": 0.0,
@@ -415,220 +204,332 @@ def tambang_triplet_online_semihard_dan_unknown(
             "rata_jarak_random": 0.0,
             "persentase_jarak_benar": 0.0,
             "jumlah_triplet": 0,
+            "jumlah_triplet_aktor": 0,
+            "jumlah_triplet_random": 0,
         }
 
-    loss_triplet_utama, stat_utama = fungsi_loss_triplet_aktor(
-        vektor_batch[daftar_anchor_idx],
-        vektor_batch[daftar_pos_idx],
-        vektor_batch[daftar_neg_idx],
-    )
-
-    if daftar_anchor_unk_idx:
-        loss_triplet_unknown, stat_unknown = fungsi_loss_triplet_unknown(
-            vektor_batch[daftar_anchor_unk_idx],
-            vektor_batch[daftar_pos_unk_idx],
-            vektor_batch[daftar_neg_unk_idx],
+    if daftar_anchor_aktor_idx:
+        loss_triplet_aktor, stat_aktor = fungsi_loss_triplet_aktor(
+            vektor_batch[daftar_anchor_aktor_idx],
+            vektor_batch[daftar_pos_aktor_idx],
+            vektor_batch[daftar_neg_aktor_idx],
         )
-        rata_jarak_random = float(stat_unknown["rata_jarak_negatif"])
     else:
-        loss_triplet_unknown = vektor_batch.new_tensor(0.0)
-        rata_jarak_random = float(stat_utama["rata_jarak_negatif"])
+        loss_triplet_aktor = vektor_batch.new_tensor(0.0)
+        stat_aktor = {"rata_jarak_negatif": 0.0, "persentase_jarak_benar": 0.0}
 
-    akurasi_batch_hard = (
+    if daftar_anchor_rand_idx:
+        loss_triplet_random, stat_random = fungsi_loss_triplet_random(
+            vektor_batch[daftar_anchor_rand_idx],
+            vektor_batch[daftar_pos_rand_idx],
+            vektor_batch[daftar_neg_rand_idx],
+        )
+        rata_jarak_random = round(akumulasi_d_neg_random / max(1, jumlah_anchor_valid), 4)
+    else:
+        loss_triplet_random = vektor_batch.new_tensor(0.0)
+        rata_jarak_random = round(akumulasi_d_neg_aktor / max(1, jumlah_anchor_valid), 4)
+
+    akurasi_triplet = (
         round((jumlah_anchor_ketat_benar / float(jumlah_anchor_valid)) * 100.0, 2)
         if jumlah_anchor_valid > 0
-        else float(stat_utama["persentase_jarak_benar"])
+        else float(stat_aktor["persentase_jarak_benar"])
     )
 
     statistik_gabungan = {
-        "rata_jarak_positif": round(akumulasi_d_pos_hard / max(1, jumlah_anchor_valid), 4),
-        "rata_jarak_negatif": round(akumulasi_d_neg_hard / max(1, jumlah_anchor_valid), 4),
+        "rata_jarak_positif": round(akumulasi_d_pos / max(1, jumlah_anchor_valid), 4),
+        "rata_jarak_negatif": round(akumulasi_d_neg_aktor / max(1, jumlah_anchor_valid), 4),
         "rata_jarak_random": rata_jarak_random,
-        "persentase_jarak_benar": akurasi_batch_hard,
-        "jumlah_triplet": len(daftar_anchor_idx),
+        "persentase_jarak_benar": akurasi_triplet,
+        "jumlah_triplet": len(daftar_anchor_aktor_idx) + len(daftar_anchor_rand_idx),
+        "jumlah_triplet_aktor": len(daftar_anchor_aktor_idx),
+        "jumlah_triplet_random": len(daftar_anchor_rand_idx),
     }
-    return loss_triplet_utama, loss_triplet_unknown, statistik_gabungan
+    return loss_triplet_aktor, loss_triplet_random, statistik_gabungan
 
 
-def ekstrak_kunci_foto_asli_dari_path_npy(path_npy: str) -> str:
-    """
-    Mengekstrak kunci unik foto sumber (image_id) dari nama file tensor .npy
-    agar pengambilan sampel positif selalu berasal dari foto asli yang BERBEDA.
-    """
-    nama = Path(path_npy).stem
-    for akhiran in (
-        "_asli",
-        "_flip_horizontal",
-        "_rotasi_kiri",
-        "_rotasi_kanan",
-        "_cahaya_terang",
-        "_cahaya_redup",
-    ):
-        if nama.endswith(akhiran):
-            return nama[: -len(akhiran)]
-    return nama
+# Menyediakan alias kompatibilitas pemanggilan modul
+tambang_triplet_online_semihard_dan_unknown = tambang_triplet_online_dua_jalur
 
 
 def pisahkan_tensor_aktor_train_dan_val(
     manifest_preprocessing: dict,
-    rasio_train: float = 0.80,
+    rasio_train: float = konfig.RASIO_SPLIT_TRAIN_FACENET,
     seed_acak: int = konfig.NILAI_SEED_ACAK,
-) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
+) -> tuple[
+    dict[str, dict[str, list[str]]],
+    dict[str, dict[str, list[str]]],
+    dict[str, list[str]],
+    dict[str, list[str]],
+]:
     """
-    Membagi daftar file tensor .npy 160x160 milik setiap aktor dan orang random ke dalam kelompok
-    train (80%) dan val (20%) berdasarkan image_id agar evaluasi validasi selalu menguji generalisasi lintas-foto.
+    Membaca pembagian split ('train' 80% dan 'val' 20%) berdasarkan metadata eksplisit image_id
+    pada manifest_preprocessing_wajah.json (tanpa memotong string nama file .npy).
+    Memastikan:
+    1. Tidak ada image_id yang menyeberang antara train dan val.
+    2. Kelompok val 100% hanya menggunakan sampel_asli (bebas dari sampel_augmentasi).
+    3. Kelompok train mengelompokkan variasi berdasarkan image_id agar 1 batch selalu mengambil foto sumber berbeda.
     """
     generator_acak = random.Random(seed_acak)
-    peta_train_aktor: dict[str, list[str]] = {}
-    peta_val_aktor: dict[str, list[str]] = {}
+    peta_train_aktor: dict[str, dict[str, list[str]]] = {}
+    peta_val_aktor: dict[str, dict[str, list[str]]] = {}
 
     data_aktor_manifest = manifest_preprocessing.get("aktor", {})
     for slug_aktor, info_aktor in sorted(data_aktor_manifest.items()):
-        kelompok_per_id_gambar: dict[str, list[str]] = {}
-        for item_rekaman in info_aktor.get("sampel_asli", []) + info_aktor.get("sampel_augmentasi", []):
-            path_npy = item_rekaman.get("path_tensor_npy")
+        asli_per_id: dict[str, list[str]] = {}
+        split_tersimpan_per_id: dict[str, str] = {}
+
+        for item_asli in info_aktor.get("sampel_asli", []):
+            path_npy = item_asli.get("path_tensor_npy")
             if not path_npy or not Path(path_npy).exists():
                 continue
-            id_gambar = str(item_rekaman.get("image_id", "0"))
-            kelompok_per_id_gambar.setdefault(id_gambar, []).append(path_npy)
+            id_gambar = str(item_asli.get("image_id", "")).strip()
+            if not id_gambar:
+                continue
+            asli_per_id.setdefault(id_gambar, []).append(path_npy)
+            nilai_split = item_asli.get("split")
+            if nilai_split in {"train", "val"}:
+                split_tersimpan_per_id[id_gambar] = nilai_split
 
-        daftar_id_unik = sorted(kelompok_per_id_gambar.keys())
-        generator_acak.shuffle(daftar_id_unik)
-
-        if len(daftar_id_unik) <= 2:
-            id_train = daftar_id_unik
-            id_val = daftar_id_unik
-        else:
-            batas_train = max(2, int(round(len(daftar_id_unik) * rasio_train)))
-            if batas_train >= len(daftar_id_unik) - 1:
-                batas_train = max(1, len(daftar_id_unik) - 2)
-            id_train = daftar_id_unik[:batas_train]
-            id_val = daftar_id_unik[batas_train:]
-
-        peta_train_aktor[slug_aktor] = [p for id_g in id_train for p in kelompok_per_id_gambar[id_g]]
-        peta_val_aktor[slug_aktor] = [p for id_g in id_val for p in kelompok_per_id_gambar[id_g]]
-
-    kelompok_random_per_orang: dict[str, list[str]] = {}
-    for item in manifest_preprocessing.get("orang_random", []):
-        path_npy_rand = item.get("path_tensor_npy")
-        if not path_npy_rand or not Path(path_npy_rand).exists():
+        daftar_id_unik = sorted(asli_per_id.keys())
+        if not daftar_id_unik:
             continue
-        id_orang = str(item.get("id_orang") or f"tunggal_{Path(path_npy_rand).stem}")
-        kelompok_random_per_orang.setdefault(id_orang, []).append(path_npy_rand)
 
-    daftar_id_orang = sorted(kelompok_random_per_orang.keys())
-    generator_acak.shuffle(daftar_id_orang)
+        # Menggunakan split persisten dari Tahap 01 bila tersedia; fallback deterministik jika membaca manifest format lama
+        if len(split_tersimpan_per_id) == len(daftar_id_unik) and "train" in split_tersimpan_per_id.values():
+            set_id_train = {k for k, v in split_tersimpan_per_id.items() if v == "train"}
+            set_id_val = {k for k, v in split_tersimpan_per_id.items() if v == "val"}
+            if not set_id_val and len(daftar_id_unik) > 2:
+                set_id_val = {daftar_id_unik[-1]}
+                set_id_train.discard(daftar_id_unik[-1])
+        else:
+            daftar_acak = list(daftar_id_unik)
+            generator_acak.shuffle(daftar_acak)
+            if len(daftar_acak) <= 2:
+                set_id_train = set(daftar_acak)
+                set_id_val = set(daftar_acak)
+            else:
+                batas_train = max(2, int(round(len(daftar_acak) * float(rasio_train))))
+                if batas_train >= len(daftar_acak) - 1:
+                    batas_train = max(1, len(daftar_acak) - 2)
+                set_id_train = set(daftar_acak[:batas_train])
+                set_id_val = set(daftar_acak[batas_train:])
 
+        kelompok_train_slug: dict[str, list[str]] = {
+            id_g: list(asli_per_id[id_g]) for id_g in sorted(set_id_train) if id_g in asli_per_id
+        }
+        # Validation murni hanya menggunakan sampel_asli tanpa sampel_augmentasi
+        kelompok_val_slug: dict[str, list[str]] = {
+            id_g: list(asli_per_id[id_g]) for id_g in sorted(set_id_val) if id_g in asli_per_id
+        }
+
+        # Menambahkan variasi sampel_augmentasi HANYA ke kelompok train berdasarkan image_id eksplisit
+        for item_aug in info_aktor.get("sampel_augmentasi", []):
+            path_npy_aug = item_aug.get("path_tensor_npy")
+            if not path_npy_aug or not Path(path_npy_aug).exists():
+                continue
+            id_gambar_aug = str(item_aug.get("image_id", "")).strip()
+            if id_gambar_aug in kelompok_train_slug and id_gambar_aug not in set_id_val:
+                kelompok_train_slug[id_gambar_aug].append(path_npy_aug)
+
+        peta_train_aktor[slug_aktor] = kelompok_train_slug
+        peta_val_aktor[slug_aktor] = kelompok_val_slug
+
+    # Memisahkan sampel orang_random ke dalam kelompok train (80%) dan val (20%)
     peta_random_train: dict[str, list[str]] = {}
     peta_random_val: dict[str, list[str]] = {}
-    if len(daftar_id_orang) >= 2:
-        batas_rand = max(1, int(round(len(daftar_id_orang) * rasio_train)))
-        if batas_rand >= len(daftar_id_orang):
-            batas_rand = len(daftar_id_orang) - 1
-        for key_r in daftar_id_orang[:batas_rand]:
-            peta_random_train[key_r] = kelompok_random_per_orang[key_r]
-        for key_r in daftar_id_orang[batas_rand:]:
-            peta_random_val[key_r] = kelompok_random_per_orang[key_r]
+    semua_item_random: list[tuple[str, str, str | None]] = []
+
+    for item_rand in manifest_preprocessing.get("orang_random", []):
+        path_npy_rand = item_rand.get("path_tensor_npy")
+        if not path_npy_rand or not Path(path_npy_rand).exists():
+            continue
+        id_orang = str(item_rand.get("id_orang") or f"tunggal_{Path(path_npy_rand).stem}")
+        split_rand = item_rand.get("split") if item_rand.get("split") in {"train", "val"} else None
+        semua_item_random.append((id_orang, path_npy_rand, split_rand))
+
+    if semua_item_random and all( item[2] in {"train", "val"} for item in semua_item_random ):
+        for id_orang, path_npy_rand, split_rand in semua_item_random:
+            if split_rand == "train":
+                peta_random_train.setdefault(id_orang, []).append(path_npy_rand)
+            else:
+                peta_random_val.setdefault(id_orang, []).append(path_npy_rand)
     else:
-        peta_random_train = dict(kelompok_random_per_orang)
-        peta_random_val = dict(kelompok_random_per_orang)
+        kelompok_random_per_orang: dict[str, list[str]] = {}
+        for id_orang, path_npy_rand, _ in semua_item_random:
+            kelompok_random_per_orang.setdefault(id_orang, []).append(path_npy_rand)
+        daftar_id_orang = sorted(kelompok_random_per_orang.keys())
+        generator_acak.shuffle(daftar_id_orang)
+        if len(daftar_id_orang) >= 2:
+            batas_rand = max(1, int(round(len(daftar_id_orang) * float(rasio_train))))
+            if batas_rand >= len(daftar_id_orang):
+                batas_rand = len(daftar_id_orang) - 1
+            for key_r in daftar_id_orang[:batas_rand]:
+                peta_random_train[key_r] = kelompok_random_per_orang[key_r]
+            for key_r in daftar_id_orang[batas_rand:]:
+                peta_random_val[key_r] = kelompok_random_per_orang[key_r]
+        else:
+            peta_random_train = dict(kelompok_random_per_orang)
+            peta_random_val = dict(kelompok_random_per_orang)
 
     return peta_train_aktor, peta_val_aktor, peta_random_train, peta_random_val
 
 
+class AntreanShuffleBatchPK:
+    """
+    Mengelola antrean pengacakan tanpa pengembalian per siklus (epoch-level shuffle queue)
+    untuk setiap aktor dan sampel orang random agar:
+    1. Foto aktor diambil merata sebelum diulang kembali pada siklus berikutnya.
+    2. Di dalam satu batch yang sama tidak pernah ada duplikasi image_id (baik saat train maupun val).
+    """
+
+    def __init__(
+        self,
+        peta_sampel_aktor: dict[str, dict[str, list[str]] | list[str]],
+        daftar_random: dict[str, list[str]] | list[str],
+    ):
+        self.kelompok_per_aktor: dict[str, dict[str, list[str]]] = {}
+        for slug, isi in peta_sampel_aktor.items():
+            if isinstance(isi, dict):
+                self.kelompok_per_aktor[slug] = {k: list(v) for k, v in isi.items() if v}
+            else:
+                self.kelompok_per_aktor[slug] = {Path(p).stem: [p] for p in isi}
+
+        if isinstance(daftar_random, dict):
+            self.peta_orang_random: dict[str, list[str]] = {k: list(v) for k, v in daftar_random.items() if v}
+        else:
+            self.peta_orang_random = {f"tunggal_{i}": [p] for i, p in enumerate(daftar_random)}
+
+        self.antrean_kunci_aktor: dict[str, list[str]] = {}
+        self.antrean_kunci_random: list[str] = []
+
+    def ambil_k_kunci_unik_aktor(
+        self,
+        slug_aktor: str,
+        jumlah_k: int,
+        generator_acak: random.Random,
+    ) -> list[str]:
+        """
+        Mengambil maksimal jumlah_k image_id berbeda untuk satu aktor dari shuffle queue
+        tanpa pernah menduplikasi image_id yang sama di dalam satu batch.
+        """
+        semua_kunci = sorted(self.kelompok_per_aktor.get(slug_aktor, {}).keys())
+        if not semua_kunci:
+            return []
+
+        # Jika total image_id unik aktor < jumlah_k, kembalikan seluruh image_id unik tanpa duplikasi
+        target_ambil = min(int(jumlah_k), len(semua_kunci))
+        antrean = self.antrean_kunci_aktor.setdefault(slug_aktor, [])
+
+        terpilih: list[str] = []
+        set_terpilih: set[str] = set()
+
+        while len(terpilih) < target_ambil:
+            if not antrean:
+                siklus_baru = [k for k in semua_kunci if k not in set_terpilih]
+                if not siklus_baru:
+                    break
+                generator_acak.shuffle(siklus_baru)
+                antrean.extend(siklus_baru)
+
+            kandidat = antrean.pop(0)
+            if kandidat not in set_terpilih:
+                terpilih.append(kandidat)
+                set_terpilih.add(kandidat)
+
+        return terpilih
+
+    def ambil_m_kunci_unik_random(
+        self,
+        jumlah_m: int,
+        generator_acak: random.Random,
+    ) -> list[str]:
+        """Mengambil jumlah_m sampel orang random unik dari shuffle queue."""
+        semua_kunci_rand = sorted(self.peta_orang_random.keys())
+        if not semua_kunci_rand or jumlah_m <= 0:
+            return []
+
+        target_m = min(int(jumlah_m), len(semua_kunci_rand))
+        terpilih: list[str] = []
+        set_terpilih: set[str] = set()
+
+        while len(terpilih) < target_m:
+            if not self.antrean_kunci_random:
+                siklus_baru = [k for k in semua_kunci_rand if k not in set_terpilih]
+                if not siklus_baru:
+                    break
+                generator_acak.shuffle(siklus_baru)
+                self.antrean_kunci_random.extend(siklus_baru)
+
+            kandidat = self.antrean_kunci_random.pop(0)
+            if kandidat not in set_terpilih:
+                terpilih.append(kandidat)
+                set_terpilih.add(kandidat)
+
+        return terpilih
+
+
 def bentuk_satu_batch_pk_dan_random(
-    peta_sampel_aktor: dict[str, list[str]],
+    peta_sampel_aktor: dict[str, dict[str, list[str]] | list[str]],
     daftar_slug_terurut: list[str],
     daftar_random: dict[str, list[str]] | list[str],
     jumlah_foto_per_aktor: int,
     jumlah_individu_random: int,
     generator_acak: random.Random,
-    sertakan_negatif_kacamata: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    antrean_shuffle: AntreanShuffleBatchPK | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """
-    Menyusun satu batch seimbang berisi:
-    - K citra wajah dari K FOTO ASLI BERBEDA (image_id berbeda) untuk setiap aktor terdaftar (label 0 .. C-1)
-      sehingga pasangan (Anchor, Positive) selalu membandingkan dua foto berbeda dari aktor yang sama.
+    Menyusun satu batch PK + Random murni dari citra wajah asli (tanpa sampel sintetis Chimera/kacamata):
+    - K citra wajah dari K image_id BERBEDA untuk setiap aktor terdaftar (label 0 .. P-1).
+      Apabila suatu aktor memiliki foto unik < K, hanya mengambil sejumlah foto unik yang tersedia tanpa duplikasi.
     - M individu orang random masing-masing 1 foto unik (label 1000 .. 1000+M-1) murni sebagai sampel Negative.
-    - Sampel Hard Negative kacamata & chimera struktur wajah (label 2000+).
     """
+    if antrean_shuffle is None:
+        antrean_shuffle = AntreanShuffleBatchPK(peta_sampel_aktor, daftar_random)
+
     daftar_tensor: list[torch.Tensor] = []
     daftar_label: list[int] = []
-    tensor_aktor_contoh: list[torch.Tensor] = []
+    daftar_id_gambar_batch: list[str] = []
 
     for id_kelas, slug_aktor in enumerate(daftar_slug_terurut):
-        koleksi_aktor = peta_sampel_aktor.get(slug_aktor, [])
-        if not koleksi_aktor:
+        kelompok_foto_asli = antrean_shuffle.kelompok_per_aktor.get(slug_aktor, {})
+        if not kelompok_foto_asli:
             continue
 
-        # Mengelompokkan path tensor berdasarkan foto asli (image_id) agar tidak memilih 2 variasi dari foto yang sama
-        kelompok_foto_asli: dict[str, list[str]] = {}
-        for path_item in koleksi_aktor:
-            kunci_foto = ekstrak_kunci_foto_asli_dari_path_npy(path_item)
-            kelompok_foto_asli.setdefault(kunci_foto, []).append(path_item)
+        kunci_terpilih = antrean_shuffle.ambil_k_kunci_unik_aktor(
+            slug_aktor=slug_aktor,
+            jumlah_k=jumlah_foto_per_aktor,
+            generator_acak=generator_acak,
+        )
 
-        daftar_kunci_foto = list(kelompok_foto_asli.keys())
-        if len(daftar_kunci_foto) >= jumlah_foto_per_aktor:
-            kunci_terpilih = generator_acak.sample(daftar_kunci_foto, jumlah_foto_per_aktor)
-        else:
-            kunci_terpilih = list(daftar_kunci_foto)
-            while len(kunci_terpilih) < jumlah_foto_per_aktor:
-                kunci_terpilih.append(generator_acak.choice(daftar_kunci_foto))
-
-        terpilih = [generator_acak.choice(kelompok_foto_asli[k]) for k in kunci_terpilih]
-
-        for indeks_lokal, path_npy in enumerate(terpilih):
+        for kunci_id in kunci_terpilih:
+            path_npy = generator_acak.choice(kelompok_foto_asli[kunci_id])
             tensor_wajah = muat_tensor_npy_ke_chw(path_npy)
             daftar_tensor.append(tensor_wajah)
             daftar_label.append(id_kelas)
-            if indeks_lokal == 0:
-                tensor_aktor_contoh.append(tensor_wajah)
+            daftar_id_gambar_batch.append(f"{slug_aktor}:{kunci_id}")
 
-    if isinstance(daftar_random, dict):
-        peta_orang_random = daftar_random
-    else:
-        peta_orang_random = {f"tunggal_{i}": [p] for i, p in enumerate(daftar_random)}
-
-    if peta_orang_random:
-        kunci_semua_orang = list(peta_orang_random.keys())
-        jumlah_ambil = min(jumlah_individu_random, len(kunci_semua_orang))
-        terpilih_orang = (
-            generator_acak.sample(kunci_semua_orang, jumlah_ambil)
-            if len(kunci_semua_orang) >= jumlah_ambil
-            else [generator_acak.choice(kunci_semua_orang) for _ in range(jumlah_ambil)]
-        )
-
-        for idx_rand, key_orang in enumerate(terpilih_orang):
-            daftar_foto_orang = peta_orang_random[key_orang]
-            path_rand = generator_acak.choice(daftar_foto_orang)
-            tensor_rand = muat_tensor_npy_ke_chw(path_rand)
-            # Setiap orang random diberi label unik tunggal (1 sampel per label) agar murni menjadi Negative
-            id_identitas_random = 1000 + idx_rand
-            daftar_tensor.append(tensor_rand)
-            daftar_label.append(id_identitas_random)
-    elif len(daftar_slug_terurut) < 2 and daftar_tensor:
-        for indeks_sintetis in range(min(4, len(daftar_tensor))):
-            daftar_tensor.append(buat_sampel_negatif_sintetis(daftar_tensor[indeks_sintetis], generator_acak))
-            daftar_label.append(2000 + indeks_sintetis)
-
-    # Menambahkan Hard Negative kacamata & chimera struktur wajah (4 sampel) agar jaringan memeriksa fitur wajah lengkap
-    if sertakan_negatif_kacamata and len(tensor_aktor_contoh) >= 2:
-        jumlah_chimera = min(4, len(tensor_aktor_contoh))
-        for idx_chimera in range(jumlah_chimera):
-            wajah_1, wajah_2 = generator_acak.sample(tensor_aktor_contoh, 2)
-            tensor_chimera = buat_negatif_kacamata_dan_struktur_sintetis(wajah_1, wajah_2, generator_acak)
-            daftar_tensor.append(tensor_chimera)
-            daftar_label.append(2000 + idx_chimera)
+    kunci_random_terpilih = antrean_shuffle.ambil_m_kunci_unik_random(
+        jumlah_m=jumlah_individu_random,
+        generator_acak=generator_acak,
+    )
+    for idx_rand, key_orang in enumerate(kunci_random_terpilih):
+        daftar_foto_orang = antrean_shuffle.peta_orang_random[key_orang]
+        path_rand = generator_acak.choice(daftar_foto_orang)
+        tensor_rand = muat_tensor_npy_ke_chw(path_rand)
+        id_identitas_random = 1000 + idx_rand
+        daftar_tensor.append(tensor_rand)
+        daftar_label.append(id_identitas_random)
+        daftar_id_gambar_batch.append(f"random:{key_orang}")
 
     tensor_batch = torch.stack(daftar_tensor, dim=0)
     label_batch = torch.tensor(daftar_label, dtype=torch.long)
-    return tensor_batch, label_batch
+    return tensor_batch, label_batch, daftar_id_gambar_batch
 
 
 def hitung_dimensi_efektif_svd(kumpulan_vektor: list[np.ndarray]) -> dict:
     """
-    Menganalisis sebaran varians ruang vektor 512-D menggunakan SVD untuk memastikan
-    embedding tersebar pada banyak dimensi biometrik.
+    Menganalisis sebaran varians ruang vektor embedding secara diagnostik menggunakan SVD
+    untuk memantau jumlah dimensi efektif (95% varians) tanpa dimasukkan ke dalam backward loss.
     """
     if len(kumpulan_vektor) < 4:
         return {"dimensi_efektif_95_persen": 0, "rasio_variansi_top3": 0.0}
@@ -653,14 +554,22 @@ def hitung_dimensi_efektif_svd(kumpulan_vektor: list[np.ndarray]) -> dict:
 def latih_model_facenet_triplet_loss(
     jumlah_epoch: int = konfig.JUMLAH_EPOCH_TRAINING_FACENET,
     batas_patience: int = konfig.BATAS_PATIENCE_EARLY_STOPPING_FACENET,
-    ukuran_batch: int = konfig.UKURAN_BATCH_TRIPLET_FACENET,
+    jumlah_foto_per_aktor_train: int = konfig.JUMLAH_FOTO_PER_AKTOR_TRAIN,
+    jumlah_foto_per_aktor_val: int = konfig.JUMLAH_FOTO_PER_AKTOR_VAL,
+    jumlah_individu_random_per_batch: int = konfig.JUMLAH_INDIVIDU_RANDOM_PER_BATCH,
+    langkah_train_per_epoch: int = konfig.JUMLAH_LANGKAH_TRAIN_PER_EPOCH,
+    langkah_val_per_epoch: int = konfig.JUMLAH_LANGKAH_VAL_PER_EPOCH,
     laju_belajar_awal: float = konfig.LAJU_BELAJAR_AWAL_FACENET,
     batas_margin_triplet: float = konfig.BATAS_MARGIN_TRIPLET_LOSS,
+    batas_margin_random: float = konfig.BATAS_MARGIN_TRIPLET_RANDOM,
+    bobot_loss_random: float = konfig.BOBOT_LOSS_TRIPLET_RANDOM,
+    dimensi_embedding: int = konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
 ) -> dict:
     """
     Mengambil tensor wajah 160x160 dari manifest_preprocessing_wajah.json (hasil Tahap 01),
-    menginisialisasi JaringanFaceNet (Regional Landmark 3x3 + GDConv 5x5) dari Epoch 0,
-    dan melatihnya dengan Online Hard-Triplet + Diskriminasi Instance Unknown + Penolakan Kacamata/Open-Set di GPU RTX 4060.
+    menginisialisasi JaringanFaceNet Dual Spatial Pooling dari Epoch 0,
+    dan melatihnya murni dengan Triplet Margin Loss 2-Jalur (Antar-Aktor + Open-Set Random)
+    menggunakan PK Shuffle Queue serta evaluasi validasi deterministik di GPU RTX 4060.
     Menyimpan bobot terbaik ke storage/app/ai/weights/hasil_training_facenet_aktor.pth.
     """
     konfig.aktifkan_output_notebook_unlimited()
@@ -673,6 +582,7 @@ def latih_model_facenet_triplet_loss(
         )
 
     manifest_crop = json.loads(path_manifest_crop.read_text(encoding="utf-8"))
+    preprocessing_sig = str(manifest_crop.get("preprocessing_signature") or PREPROCESSING_SIGNATURE_AKTIF)
     _, objek_device_gpu, info_perangkat_gpu = konfig.pilih_perangkat_gpu_rtx_wajib(wajib_cuda=True)
 
     peta_train_aktor, peta_val_aktor, random_train, random_val = pisahkan_tensor_aktor_train_dan_val(
@@ -682,51 +592,42 @@ def latih_model_facenet_triplet_loss(
     if not daftar_slug_aktor:
         raise RuntimeError("Tidak ditemukan tensor wajah aktor untuk dilatih pada manifest preprocessing.")
 
-    peta_semua_aktor: dict[str, list[str]] = {
-        slug_a: list(dict.fromkeys(peta_train_aktor.get(slug_a, []) + peta_val_aktor.get(slug_a, [])))
-        for slug_a in daftar_slug_aktor
-    }
-    peta_semua_random: dict[str, list[str]] = {**random_train, **random_val}
+    jumlah_aktor_p = len(daftar_slug_aktor)
+    jumlah_random_train_aktif = min(int(jumlah_individu_random_per_batch), len(random_train)) if random_train else 0
+    jumlah_random_val_aktif = min(int(jumlah_individu_random_per_batch), len(random_val)) if random_val else 0
+    ukuran_batch_train_aktual = (jumlah_aktor_p * int(jumlah_foto_per_aktor_train)) + jumlah_random_train_aktif
+    ukuran_batch_val_aktual = (jumlah_aktor_p * int(jumlah_foto_per_aktor_val)) + jumlah_random_val_aktif
 
-    jumlah_foto_per_aktor = 4
-    jumlah_individu_random_per_batch = 24 if random_train else 0
-    jumlah_langkah_train_per_epoch = max(24, min(40, int(round(640 / max(1, ukuran_batch)))))
-    jumlah_langkah_val_per_epoch = 10
+    jaringan_facenet = JaringanFaceNet(
+        dimensi_embedding=int(dimensi_embedding),
+        peluang_dropout=0.20,
+    ).to(objek_device_gpu)
+    meta_arsitektur = jaringan_facenet.ambil_metadata_arsitektur()
 
     print("=" * 78)
-    print("  TAHAP 02: PELATIHAN FACENET LANDMARK 3x3 + GDCONV 5x5 & OPEN-SET TRIPLET (RTX 4060)")
+    print("  TAHAP 02: PELATIHAN FACENET DUAL SPATIAL POOLING & TRIPLET LOSS 2-JALUR (RTX 4060)")
     print("=" * 78)
     print(f"[*] Perangkat Komputasi GPU     : {info_perangkat_gpu['nama_gpu']} ({info_perangkat_gpu['vram_gb']} GB VRAM)")
     print(f"[*] Indeks Perangkat            : {info_perangkat_gpu['device_pytorch']} ({info_perangkat_gpu['catatan_task_manager']})")
-    print(f"[*] Jumlah Aktor & Orang Random : {len(daftar_slug_aktor)} aktor | {len(random_train) + len(random_val)} identitas orang random")
+    print(
+        f"[*] Arsitektur & Parameter      : {meta_arsitektur['arsitektur']} (v{meta_arsitektur['checkpoint_version']}) | "
+        f"{meta_arsitektur['total_parameter']:,} parameter | Dimensi = {meta_arsitektur['dimensi_embedding']}-D"
+    )
+    print(f"[*] Jumlah Aktor & Orang Random : {jumlah_aktor_p} aktor | Train Random={len(random_train)}, Val Random={len(random_val)}")
     print(f"[*] Target Epoch & Patience     : Maks {jumlah_epoch} Epoch (Early Stopping Patience = {batas_patience})")
-    print(f"[*] Komposisi Batch PK + Random : {len(daftar_slug_aktor)}x{jumlah_foto_per_aktor} foto asli berbeda + {jumlah_individu_random_per_batch} random negatif + 4 hard-neg")
-    print(f"[*] Dimensi Vektor & Margin     : {konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET}-D | Margin Aktor={batas_margin_triplet}, Unknown={round(batas_margin_triplet + 0.25, 2)}")
-
-    jaringan_facenet = JaringanFaceNet(
-        dimensi_embedding=konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
-        peluang_dropout=0.25,
-    ).to(objek_device_gpu)
-
-    kepala_klasifikasi = (
-        LapisanKlasifikasiCosine(
-            dimensi_embedding=konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
-            jumlah_kelas_aktor=len(daftar_slug_aktor),
-            skala_logit=16.0,
-            margin_kosine=0.20,
-        ).to(objek_device_gpu)
-        if len(daftar_slug_aktor) >= 2
-        else None
+    print(
+        f"[*] Komposisi Batch PK + Random : Train = ({jumlah_aktor_p}x{jumlah_foto_per_aktor_train}) + {jumlah_random_train_aktif} = {ukuran_batch_train_aktual} sampel "
+        f"({langkah_train_per_epoch} langkah/epoch) | Val = ({jumlah_aktor_p}x{jumlah_foto_per_aktor_val}) + {jumlah_random_val_aktif} = {ukuran_batch_val_aktual} sampel"
+    )
+    print(
+        f"[*] Rumus Fungsi Loss Murni     : L_total = L_triplet_aktor(m={batas_margin_triplet}) + "
+        f"{bobot_loss_random} * L_triplet_random(m={batas_margin_random})"
     )
 
     fungsi_loss_triplet_aktor = FungsiTripletMarginLoss(batas_margin=batas_margin_triplet)
-    fungsi_loss_triplet_unknown = FungsiTripletMarginLoss(batas_margin=batas_margin_triplet + 0.25)
-    fungsi_loss_klasifikasi = nn.CrossEntropyLoss(label_smoothing=0.05)
+    fungsi_loss_triplet_random = FungsiTripletMarginLoss(batas_margin=batas_margin_random)
 
     daftar_parameter_dilatih = list(jaringan_facenet.parameters())
-    if kepala_klasifikasi is not None:
-        daftar_parameter_dilatih += list(kepala_klasifikasi.parameters())
-
     optimizer_adamw = torch.optim.AdamW(
         daftar_parameter_dilatih,
         lr=laju_belajar_awal,
@@ -738,24 +639,25 @@ def latih_model_facenet_triplet_loss(
         eta_min=laju_belajar_awal * 0.05,
     )
 
+    antrean_train = AntreanShuffleBatchPK(peta_train_aktor, random_train)
+
     waktu_mulai = time.time()
     riwayat_epoch = []
     val_loss_terbaik = float("inf")
     akurasi_triplet_terbaik = -1.0
     epoch_terbaik = 0
     hitung_tanpa_perbaikan = 0
-    state_kepala_terbaik = None
+    info_dimensi_terbaik = {"dimensi_efektif_95_persen": 0, "rasio_variansi_top3": 0.0}
     kelas_progress_bar = muat_kelas_progress_bar_training()
     ukuran_wajah_input = int(konfig.UKURAN_RESOLUSI_WAJAH_FACENET[0])
-    info_dimensi_akhir = {"dimensi_efektif_95_persen": 0, "rasio_variansi_top3": 0.0}
 
     for nomor_epoch in range(1, jumlah_epoch + 1):
         generator_train = random.Random(konfig.NILAI_SEED_ACAK + (nomor_epoch * 1009))
-        generator_val = random.Random(konfig.NILAI_SEED_ACAK + 77777 + (nomor_epoch * 31))
+        # Seed validasi dikunci tetap di setiap epoch agar perbandingan ValLoss dari Epoch 1 s/d 60 deterministik
+        generator_val = random.Random(konfig.NILAI_SEED_ACAK + 77777)
+        antrean_val_tetap = AntreanShuffleBatchPK(peta_val_aktor, random_val)
 
         jaringan_facenet.train()
-        if kepala_klasifikasi is not None:
-            kepala_klasifikasi.train()
 
         print(
             f"\n{'Epoch':>11} {'GPU_mem':>10} {'TrainLoss':>10} "
@@ -767,74 +669,41 @@ def latih_model_facenet_triplet_loss(
         jumlah_batch_train = 0
 
         progress_train = kelas_progress_bar(
-            range(jumlah_langkah_train_per_epoch),
+            range(int(langkah_train_per_epoch)),
             desc=(
                 f"{f'{nomor_epoch}/{jumlah_epoch}':>11} {'0.00G':>10} "
                 f"{'0.0000':>10} {'0.0%':>10} {0:>10} {ukuran_wajah_input:>10}"
             ),
-            total=jumlah_langkah_train_per_epoch,
+            total=int(langkah_train_per_epoch),
             file=sys.stdout,
         )
 
         for _ in progress_train:
-            tensor_batch, label_batch = bentuk_satu_batch_pk_dan_random(
+            tensor_batch, label_batch, _ = bentuk_satu_batch_pk_dan_random(
                 peta_sampel_aktor=peta_train_aktor,
                 daftar_slug_terurut=daftar_slug_aktor,
                 daftar_random=random_train,
-                jumlah_foto_per_aktor=jumlah_foto_per_aktor,
-                jumlah_individu_random=jumlah_individu_random_per_batch,
+                jumlah_foto_per_aktor=jumlah_foto_per_aktor_train,
+                jumlah_individu_random=jumlah_random_train_aktif,
                 generator_acak=generator_train,
-                sertakan_negatif_kacamata=True,
+                antrean_shuffle=antrean_train,
             )
-            tensor_batch = augmentasi_tensor_wajah_realtime(tensor_batch.to(objek_device_gpu))
+            tensor_batch = tensor_batch.to(objek_device_gpu)
             label_batch = label_batch.to(objek_device_gpu)
 
             optimizer_adamw.zero_grad()
             vektor_batch = jaringan_facenet(tensor_batch)
 
-            loss_triplet_utama, loss_triplet_unknown, stat_batch = tambang_triplet_online_semihard_dan_unknown(
+            loss_triplet_aktor, loss_triplet_random, stat_batch = tambang_triplet_online_dua_jalur(
                 vektor_batch=vektor_batch,
                 label_batch=label_batch,
                 fungsi_loss_triplet_aktor=fungsi_loss_triplet_aktor,
-                fungsi_loss_triplet_unknown=fungsi_loss_triplet_unknown,
+                fungsi_loss_triplet_random=fungsi_loss_triplet_random,
                 batas_margin_aktor=batas_margin_triplet,
+                batas_margin_random=batas_margin_random,
             )
-            loss_dekorasi = hitung_penalti_dekorasi_dimensi(vektor_batch)
-            loss_uniformitas = hitung_loss_uniformitas_hypersphere(vektor_batch, label_batch)
 
-            loss_klasifikasi = vektor_batch.new_tensor(0.0)
-            loss_tarik_prototipe = vektor_batch.new_tensor(0.0)
-            loss_tolak_prototipe = vektor_batch.new_tensor(0.0)
-            if kepala_klasifikasi is not None:
-                masker_aktor_batch = (label_batch >= 0) & (label_batch < 1000)
-                if masker_aktor_batch.any():
-                    logit_aktor = kepala_klasifikasi(
-                        vektor_batch[masker_aktor_batch],
-                        label_batch[masker_aktor_batch],
-                    )
-                    loss_klasifikasi = fungsi_loss_klasifikasi(logit_aktor, label_batch[masker_aktor_batch])
-                    loss_tarik_prototipe = kepala_klasifikasi.hitung_loss_tarik_prototipe(
-                        vektor_batch[masker_aktor_batch],
-                        label_batch[masker_aktor_batch],
-                        batas_jarak_target=0.28,
-                    )
-
-                masker_non_aktor = (label_batch >= 1000) | (label_batch < 0)
-                if masker_non_aktor.any():
-                    loss_tolak_prototipe = kepala_klasifikasi.hitung_penalti_tolak_unknown(
-                        vektor_batch[masker_non_aktor],
-                        batas_kosine_maksimum=0.12,
-                    )
-
-            loss_total = (
-                loss_triplet_utama
-                + (0.85 * loss_triplet_unknown)
-                + (0.80 * loss_klasifikasi)
-                + (0.65 * loss_tarik_prototipe)
-                + (0.35 * loss_tolak_prototipe)
-                + (0.45 * loss_dekorasi)
-                + (0.25 * loss_uniformitas)
-            )
+            loss_total = loss_triplet_aktor + (float(bobot_loss_random) * loss_triplet_random)
             loss_total.backward()
             torch.nn.utils.clip_grad_norm_(daftar_parameter_dilatih, max_norm=2.0)
             optimizer_adamw.step()
@@ -861,10 +730,8 @@ def latih_model_facenet_triplet_loss(
 
         penjadwal_lr.step()
 
-        # Mengevaluasi performa pemisahan jarak positif lintas-foto vs negatif & random pada split validasi
+        # Mengevaluasi performa pemisahan jarak positif lintas-foto vs negatif & random pada split validasi deterministik
         jaringan_facenet.eval()
-        if kepala_klasifikasi is not None:
-            kepala_klasifikasi.eval()
 
         akumulasi_loss_val = 0.0
         akumulasi_jarak_pos_val = 0.0
@@ -876,38 +743,40 @@ def latih_model_facenet_triplet_loss(
         kumpulan_vektor_val_epoch: list[np.ndarray] = []
 
         progress_val = kelas_progress_bar(
-            range(jumlah_langkah_val_per_epoch),
+            range(int(langkah_val_per_epoch)),
             desc=(
                 f"{'':>11} {'Split':>10} {'Triplets':>10} "
                 f"{'ValLoss':>10} {'Dist(+)':>10} {'Dist(-)':>10} {'ValAcc':>10}"
             ),
-            total=jumlah_langkah_val_per_epoch,
+            total=int(langkah_val_per_epoch),
             file=sys.stdout,
         )
 
         with torch.no_grad():
             for _ in progress_val:
-                tensor_val, label_val = bentuk_satu_batch_pk_dan_random(
+                tensor_val, label_val, _ = bentuk_satu_batch_pk_dan_random(
                     peta_sampel_aktor=peta_val_aktor,
                     daftar_slug_terurut=daftar_slug_aktor,
                     daftar_random=random_val,
-                    jumlah_foto_per_aktor=2,
-                    jumlah_individu_random=min(24, len(random_val)) if random_val else 0,
+                    jumlah_foto_per_aktor=jumlah_foto_per_aktor_val,
+                    jumlah_individu_random=jumlah_random_val_aktif,
                     generator_acak=generator_val,
-                    sertakan_negatif_kacamata=True,
+                    antrean_shuffle=antrean_val_tetap,
                 )
                 tensor_val = tensor_val.to(objek_device_gpu)
                 label_val = label_val.to(objek_device_gpu)
 
                 vektor_val = jaringan_facenet(tensor_val)
-                loss_val_utama, loss_val_unk, stat_val = tambang_triplet_online_semihard_dan_unknown(
+                loss_val_aktor, loss_val_random, stat_val = tambang_triplet_online_dua_jalur(
                     vektor_batch=vektor_val,
                     label_batch=label_val,
                     fungsi_loss_triplet_aktor=fungsi_loss_triplet_aktor,
-                    fungsi_loss_triplet_unknown=fungsi_loss_triplet_unknown,
+                    fungsi_loss_triplet_random=fungsi_loss_triplet_random,
                     batas_margin_aktor=batas_margin_triplet,
+                    batas_margin_random=batas_margin_random,
                 )
-                loss_val_gabungan = loss_val_utama + (0.75 * loss_val_unk)
+                # Menggunakan bobot_loss_random yang identik (0.85) antara fase training dan fase validasi
+                loss_val_gabungan = loss_val_aktor + (float(bobot_loss_random) * loss_val_random)
 
                 akumulasi_loss_val += float(loss_val_gabungan.item())
                 akumulasi_jarak_pos_val += stat_val["rata_jarak_positif"]
@@ -928,7 +797,7 @@ def latih_model_facenet_triplet_loss(
         rata_jarak_neg = round(akumulasi_jarak_neg_val / max(1, jumlah_batch_val), 4)
         rata_jarak_rand = round(akumulasi_jarak_rand_val / max(1, jumlah_batch_val), 4)
         rata_benar_val = round(akumulasi_benar_val / max(1, jumlah_batch_val), 2)
-        info_dimensi_akhir = hitung_dimensi_efektif_svd(kumpulan_vektor_val_epoch)
+        info_dimensi_epoch = hitung_dimensi_efektif_svd(kumpulan_vektor_val_epoch)
 
         data_satu_epoch = {
             "epoch": nomor_epoch,
@@ -939,7 +808,8 @@ def latih_model_facenet_triplet_loss(
             "val_jarak_negatif": rata_jarak_neg,
             "val_jarak_random": rata_jarak_rand,
             "val_triplet_accuracy_persen": rata_benar_val,
-            "dimensi_efektif_95_persen": info_dimensi_akhir["dimensi_efektif_95_persen"],
+            "dimensi_efektif_95_persen": info_dimensi_epoch["dimensi_efektif_95_persen"],
+            "rasio_variansi_top3": info_dimensi_epoch["rasio_variansi_top3"],
             "learning_rate": round(float(optimizer_adamw.param_groups[0]["lr"]), 6),
         }
         riwayat_epoch.append(data_satu_epoch)
@@ -958,20 +828,27 @@ def latih_model_facenet_triplet_loss(
             akurasi_triplet_terbaik = rata_benar_val
             epoch_terbaik = nomor_epoch
             hitung_tanpa_perbaikan = 0
-            if kepala_klasifikasi is not None:
-                state_kepala_terbaik = {k: v.detach().cpu().clone() for k, v in kepala_klasifikasi.state_dict().items()}
+            # Menyimpan metrik SVD dari epoch_terbaik agar selaras 1:1 dengan checkpoint terbaik
+            info_dimensi_terbaik = dict(info_dimensi_epoch)
 
             konfig.FILE_BOBOT_HASIL_TRAINING_FACENET.parent.mkdir(parents=True, exist_ok=True)
             torch.save(
                 {
-                    "arsitektur": "JaringanFaceNet",
+                    "arsitektur": meta_arsitektur["arsitektur"],
+                    "checkpoint_version": meta_arsitektur["checkpoint_version"],
                     "pretrained_digunakan": False,
-                    "dimensi_embedding": konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
+                    "dimensi_embedding": meta_arsitektur["dimensi_embedding"],
+                    "total_parameter": meta_arsitektur["total_parameter"],
+                    "preprocessing_signature": preprocessing_sig,
                     "resolusi_input": list(konfig.UKURAN_RESOLUSI_WAJAH_FACENET),
+                    "margin_triplet_aktor": float(batas_margin_triplet),
+                    "margin_triplet_random": float(batas_margin_random),
+                    "bobot_loss_random": float(bobot_loss_random),
                     "epoch_terbaik": epoch_terbaik,
                     "val_triplet_loss_terbaik": val_loss_terbaik,
                     "val_triplet_accuracy_persen": akurasi_triplet_terbaik,
-                    "dimensi_efektif_95_persen": info_dimensi_akhir["dimensi_efektif_95_persen"],
+                    "dimensi_efektif_95_persen": info_dimensi_terbaik["dimensi_efektif_95_persen"],
+                    "rasio_variansi_top3": info_dimensi_terbaik["rasio_variansi_top3"],
                     "state_dict_model": jaringan_facenet.state_dict(),
                 },
                 str(konfig.FILE_BOBOT_HASIL_TRAINING_FACENET),
@@ -985,111 +862,51 @@ def latih_model_facenet_triplet_loss(
                 )
                 break
 
-    # Tahap Konsolidasi Lintas-Foto 100% Dataset Referensi (8 Epoch Laju Belajar Rendah)
-    # Memastikan 20% foto referensi yang sebelumnya berada di split validasi ikut ditarik rapat ke prototipe kelas aktornya
-    if konfig.FILE_BOBOT_HASIL_TRAINING_FACENET.exists() and jumlah_epoch >= 5:
-        checkpoint_terbaik = torch.load(str(konfig.FILE_BOBOT_HASIL_TRAINING_FACENET), map_location=objek_device_gpu, weights_only=False)
-        jaringan_facenet.load_state_dict(checkpoint_terbaik["state_dict_model"])
-        if kepala_klasifikasi is not None and state_kepala_terbaik is not None:
-            kepala_klasifikasi.load_state_dict({k: v.to(objek_device_gpu) for k, v in state_kepala_terbaik.items()})
-
-        epoch_konsolidasi = min(8, max(3, jumlah_epoch // 6))
-        print(f"\n[*] Menjalankan Konsolidasi Lintas-Foto ({epoch_konsolidasi} Epoch) pada 100% foto referensi aktor...")
-        optimizer_konsolidasi = torch.optim.AdamW(
-            daftar_parameter_dilatih,
-            lr=laju_belajar_awal * 0.25,
-            weight_decay=konfig.WEIGHT_DECAY_FACENET,
-        )
-        penjadwal_konsolidasi = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer_konsolidasi,
-            T_max=epoch_konsolidasi,
-            eta_min=laju_belajar_awal * 0.04,
-        )
-        jaringan_facenet.train()
-        if kepala_klasifikasi is not None:
-            kepala_klasifikasi.train()
-
-        for ep_k in range(1, epoch_konsolidasi + 1):
-            gen_k = random.Random(konfig.NILAI_SEED_ACAK + 90001 + (ep_k * 131))
-            for _ in range(jumlah_langkah_train_per_epoch):
-                tb_k, lb_k = bentuk_satu_batch_pk_dan_random(
-                    peta_sampel_aktor=peta_semua_aktor,
-                    daftar_slug_terurut=daftar_slug_aktor,
-                    daftar_random=peta_semua_random,
-                    jumlah_foto_per_aktor=jumlah_foto_per_aktor,
-                    jumlah_individu_random=jumlah_individu_random_per_batch,
-                    generator_acak=gen_k,
-                    sertakan_negatif_kacamata=True,
-                )
-                tb_k = augmentasi_tensor_wajah_realtime(tb_k.to(objek_device_gpu))
-                lb_k = lb_k.to(objek_device_gpu)
-
-                optimizer_konsolidasi.zero_grad()
-                vb_k = jaringan_facenet(tb_k)
-                l_trip_k, l_unk_k, _ = tambang_triplet_online_semihard_dan_unknown(
-                    vektor_batch=vb_k,
-                    label_batch=lb_k,
-                    fungsi_loss_triplet_aktor=fungsi_loss_triplet_aktor,
-                    fungsi_loss_triplet_unknown=fungsi_loss_triplet_unknown,
-                    batas_margin_aktor=batas_margin_triplet,
-                )
-                l_dek_k = hitung_penalti_dekorasi_dimensi(vb_k)
-                l_uni_k = hitung_loss_uniformitas_hypersphere(vb_k, lb_k)
-                l_klas_k = vb_k.new_tensor(0.0)
-                l_tarik_k = vb_k.new_tensor(0.0)
-                l_tolak_k = vb_k.new_tensor(0.0)
-                if kepala_klasifikasi is not None:
-                    m_akt = (lb_k >= 0) & (lb_k < 1000)
-                    if m_akt.any():
-                        logit_k = kepala_klasifikasi(vb_k[m_akt], lb_k[m_akt])
-                        l_klas_k = fungsi_loss_klasifikasi(logit_k, lb_k[m_akt])
-                        l_tarik_k = kepala_klasifikasi.hitung_loss_tarik_prototipe(vb_k[m_akt], lb_k[m_akt], batas_jarak_target=0.26)
-                    m_non = (lb_k >= 1000) | (lb_k < 0)
-                    if m_non.any():
-                        l_tolak_k = kepala_klasifikasi.hitung_penalti_tolak_unknown(vb_k[m_non], batas_kosine_maksimum=0.12)
-
-                l_tot_k = (
-                    l_trip_k
-                    + (0.85 * l_unk_k)
-                    + (0.85 * l_klas_k)
-                    + (0.75 * l_tarik_k)
-                    + (0.35 * l_tolak_k)
-                    + (0.45 * l_dek_k)
-                    + (0.25 * l_uni_k)
-                )
-                l_tot_k.backward()
-                torch.nn.utils.clip_grad_norm_(daftar_parameter_dilatih, max_norm=2.0)
-                optimizer_konsolidasi.step()
-            penjadwal_konsolidasi.step()
-
-        torch.save(
-            {
-                "arsitektur": "JaringanFaceNet",
-                "pretrained_digunakan": False,
-                "dimensi_embedding": konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
-                "resolusi_input": list(konfig.UKURAN_RESOLUSI_WAJAH_FACENET),
-                "epoch_terbaik": epoch_terbaik,
-                "val_triplet_loss_terbaik": val_loss_terbaik,
-                "val_triplet_accuracy_persen": akurasi_triplet_terbaik,
-                "dimensi_efektif_95_persen": info_dimensi_akhir["dimensi_efektif_95_persen"],
-                "state_dict_model": jaringan_facenet.state_dict(),
-            },
+    if konfig.FILE_BOBOT_HASIL_TRAINING_FACENET.exists():
+        checkpoint_terbaik = torch.load(
             str(konfig.FILE_BOBOT_HASIL_TRAINING_FACENET),
+            map_location=objek_device_gpu,
+            weights_only=False,
         )
-        print("[OK] Konsolidasi 100% foto referensi aktor selesai & bobot final diperbarui.")
+        jaringan_facenet.load_state_dict(checkpoint_terbaik["state_dict_model"])
+        print(
+            f"\n[OK] Model terbaik dari Epoch {epoch_terbaik} dipertahankan murni dari validasi 80/20 "
+            "(tanpa konsolidasi 100% data untuk mencegah overfitting & data leakage)."
+        )
 
+    model_sig = hitung_model_signature_file(konfig.FILE_BOBOT_HASIL_TRAINING_FACENET)
     durasi_detik = round(time.time() - waktu_mulai, 2)
     data_hasil_training_facenet = {
         "status_training": "berhasil",
         "pretrained_digunakan": False,
-        "arsitektur_model": "JaringanFaceNet (Regional Landmark 3x3 + GDConv 5x5 + Open-Set Instance Triplet)",
+        "arsitektur_model": meta_arsitektur["arsitektur"],
+        "checkpoint_version": meta_arsitektur["checkpoint_version"],
+        "dimensi_embedding": meta_arsitektur["dimensi_embedding"],
+        "total_parameter": meta_arsitektur["total_parameter"],
+        "model_signature": model_sig,
+        "preprocessing_signature": preprocessing_sig,
         "info_perangkat_gpu": info_perangkat_gpu,
         "path_bobot_hasil_training_facenet": str(konfig.FILE_BOBOT_HASIL_TRAINING_FACENET),
+        "komposisi_batch_pk": {
+            "jumlah_aktor_p": jumlah_aktor_p,
+            "jumlah_foto_per_aktor_train_k": int(jumlah_foto_per_aktor_train),
+            "jumlah_foto_per_aktor_val_k": int(jumlah_foto_per_aktor_val),
+            "jumlah_random_per_batch_m": int(jumlah_individu_random_per_batch),
+            "ukuran_batch_train_aktual": ukuran_batch_train_aktual,
+            "ukuran_batch_val_aktual": ukuran_batch_val_aktual,
+            "langkah_train_per_epoch": int(langkah_train_per_epoch),
+            "langkah_val_per_epoch": int(langkah_val_per_epoch),
+        },
+        "konfigurasi_triplet_loss": {
+            "margin_triplet_aktor": float(batas_margin_triplet),
+            "margin_triplet_random": float(batas_margin_random),
+            "bobot_loss_random": float(bobot_loss_random),
+        },
         "jumlah_epoch_dijalankan": len(riwayat_epoch),
         "epoch_terbaik": epoch_terbaik,
         "val_triplet_loss_terbaik": val_loss_terbaik,
         "val_triplet_accuracy_terbaik_persen": akurasi_triplet_terbaik,
-        "kesehatan_dimensi_embedding": info_dimensi_akhir,
+        "kesehatan_dimensi_embedding": info_dimensi_terbaik,
         "durasi_training_detik": durasi_detik,
         "riwayat_epoch": riwayat_epoch,
     }
@@ -1098,11 +915,15 @@ def latih_model_facenet_triplet_loss(
     path_laporan_facenet.write_text(json.dumps(data_hasil_training_facenet, indent=2), encoding="utf-8")
 
     print("\n" + "=" * 78)
-    print("  PELATIHAN FACENET TRIPLET LOSS SELESAI")
+    print("  PELATIHAN FACENET TRIPLET LOSS 2-JALUR SELESAI")
     print("=" * 78)
     print(f"[OK] Bobot terbaik disimpan ke : {konfig.FILE_BOBOT_HASIL_TRAINING_FACENET}")
+    print(f"[OK] Fingerprint Model (.pth)  : {model_sig} (Preprocessing Sig: {preprocessing_sig})")
     print(f"[OK] Epoch terbaik             : Epoch {epoch_terbaik} (Val Loss = {val_loss_terbaik}, Acc = {akurasi_triplet_terbaik}%)")
-    print(f"[OK] Dimensi efektif 95% (SVD) : {info_dimensi_akhir['dimensi_efektif_95_persen']} dimensi (Top-3 var = {info_dimensi_akhir['rasio_variansi_top3'] * 100:.1f}%)")
+    print(
+        f"[OK] Dimensi efektif 95% (SVD) : {info_dimensi_terbaik['dimensi_efektif_95_persen']} dimensi "
+        f"(Top-3 var = {info_dimensi_terbaik['rasio_variansi_top3'] * 100:.1f}%)"
+    )
     print(f"[OK] Durasi pelatihan          : {durasi_detik} detik")
 
     return data_hasil_training_facenet

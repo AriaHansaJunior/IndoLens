@@ -31,7 +31,14 @@ from config.config import (
     BATAS_AMBANG_JARAK_EUCLIDEAN,
     RASIO_MARGIN_CROP_WAJAH,
 )
-from config.dataset import DIMENSI_EMBEDDING_FACENET
+from config.dataset import (
+    DIMENSI_EMBEDDING_FACENET,
+    PETA_SLUG_AKTOR_TARGET_RESMI,
+    PETA_ID_AKTOR_TARGET_RESMI,
+    PREPROCESSING_SIGNATURE_AKTIF,
+    ambil_nama_resmi_aktor_target,
+    normalisasi_slug_identitas_aktor,
+)
 from yolo.detector import (
     muat_model_hasil_training_yolo,
     prediksi_wajah_pada_frame,
@@ -39,6 +46,7 @@ from yolo.detector import (
 )
 from facenet.embedding_generator import (
     muat_model_hasil_training_facenet,
+    ambil_metadata_model_facenet_aktif,
     ekstrak_vektor_embedding_wajah,
     ekstrak_embedding_wajah_tahan_tolehan as ekstrak_embedding_tahan_tolehan_batched,
     pilih_perangkat_komputasi_facenet,
@@ -46,13 +54,16 @@ from facenet.embedding_generator import (
 from recognition.embedding_matcher import (
     muat_semua_database_embedding_aktor,
     muat_embedding_satu_aktor,
+    validasi_sinkronisasi_manifest_dan_model,
     cari_kecocokan_aktor_terdekat,
 )
 
-# Menyimpan instance model hasil training, waktu modifikasi file, dan database embedding referensi di memori
+# Menyimpan instance model hasil training, status sinkronisasi signature, dan database embedding referensi di memori
 MODEL_YOLO_AKTIF = None
 MODEL_FACENET_AKTIF = None
 KAMUS_EMBEDDING_AKTOR_AKTIF: dict = {}
+GALLERY_EMBEDDING_SINKRON: bool = False
+PESAN_SINKRONISASI_GALLERY: str = "Belum diverifikasi."
 _MTIME_BOBOT_FACENET: float = 0.0
 _MTIME_MANIFEST_EMBEDDING: float = 0.0
 
@@ -82,14 +93,19 @@ def ambil_batas_ambang_jarak_aktif() -> float:
     return float(BATAS_AMBANG_JARAK_EUCLIDEAN)
 
 
-def pastikan_model_hasil_training_siap() -> tuple[bool, str]:
+def pastikan_model_hasil_training_siap(wajib_sinkron_manifest: bool = True) -> tuple[bool, str]:
     """
     Memeriksa dan memuat bobot hasil_training_yolov8_wajah.pt serta hasil_training_facenet_aktor.pth
-    ke memori GPU RTX 4060 apabila file bobot hasil pelatihan dari Jupyter Notebook sudah tersedia.
+    ke memori GPU RTX 4060, sekaligus memvalidasi kecocokan 64-karakter SHA-256 model_signature,
+    preprocessing_signature, arsitektur, dan dimensi_embedding terhadap python/embeddings/manifest.json.
     """
-    global MODEL_YOLO_AKTIF, MODEL_FACENET_AKTIF, KAMUS_EMBEDDING_AKTOR_AKTIF, _MTIME_BOBOT_FACENET, _MTIME_MANIFEST_EMBEDDING
+    global MODEL_YOLO_AKTIF, MODEL_FACENET_AKTIF, KAMUS_EMBEDDING_AKTOR_AKTIF
+    global GALLERY_EMBEDDING_SINKRON, PESAN_SINKRONISASI_GALLERY
+    global _MTIME_BOBOT_FACENET, _MTIME_MANIFEST_EMBEDDING
 
     if not FILE_BOBOT_HASIL_TRAINING_YOLO.exists():
+        GALLERY_EMBEDDING_SINKRON = False
+        PESAN_SINKRONISASI_GALLERY = "Bobot YOLOv8 belum tersedia."
         return (
             False,
             f"Bobot YOLOv8 belum ditraining ({FILE_BOBOT_HASIL_TRAINING_YOLO.name} belum tersedia). "
@@ -97,6 +113,8 @@ def pastikan_model_hasil_training_siap() -> tuple[bool, str]:
         )
 
     if not FILE_BOBOT_HASIL_TRAINING_FACENET.exists():
+        GALLERY_EMBEDDING_SINKRON = False
+        PESAN_SINKRONISASI_GALLERY = "Bobot FaceNet belum tersedia."
         return (
             False,
             f"Bobot FaceNet belum ditraining ({FILE_BOBOT_HASIL_TRAINING_FACENET.name} belum tersedia). "
@@ -108,18 +126,36 @@ def pastikan_model_hasil_training_siap() -> tuple[bool, str]:
             MODEL_YOLO_AKTIF = muat_model_hasil_training_yolo(FILE_BOBOT_HASIL_TRAINING_YOLO)
 
         mtime_fn_baru = FILE_BOBOT_HASIL_TRAINING_FACENET.stat().st_mtime
+        model_fn_diperbarui = False
         if MODEL_FACENET_AKTIF is None or abs(mtime_fn_baru - _MTIME_BOBOT_FACENET) > 1e-3:
             MODEL_FACENET_AKTIF = muat_model_hasil_training_facenet(FILE_BOBOT_HASIL_TRAINING_FACENET)
             _MTIME_BOBOT_FACENET = mtime_fn_baru
+            model_fn_diperbarui = True
+
+        sinkron, pesan_sinkron, _ = validasi_sinkronisasi_manifest_dan_model(
+            folder_dasar_embedding=BASE_DIR / "embeddings",
+            path_bobot_facenet=FILE_BOBOT_HASIL_TRAINING_FACENET,
+        )
+        GALLERY_EMBEDDING_SINKRON = sinkron
+        PESAN_SINKRONISASI_GALLERY = pesan_sinkron
 
         if PATH_MANIFEST_EMBEDDING.exists():
             mtime_man_baru = PATH_MANIFEST_EMBEDDING.stat().st_mtime
-            if not KAMUS_EMBEDDING_AKTOR_AKTIF or abs(mtime_man_baru - _MTIME_MANIFEST_EMBEDDING) > 1e-3:
+            if (
+                not KAMUS_EMBEDDING_AKTOR_AKTIF
+                or model_fn_diperbarui
+                or abs(mtime_man_baru - _MTIME_MANIFEST_EMBEDDING) > 1e-3
+            ):
                 KAMUS_EMBEDDING_AKTOR_AKTIF = muat_semua_database_embedding_aktor(BASE_DIR / "embeddings")
                 _MTIME_MANIFEST_EMBEDDING = mtime_man_baru
 
-        return True, "Model YOLOv8 dan FaceNet aktif di GPU."
+        if wajib_sinkron_manifest and not sinkron:
+            return False, pesan_sinkron
+
+        return True, "Model YOLOv8, FaceNet, dan gallery embedding sinkron di GPU."
     except Exception as galat_muat:
+        GALLERY_EMBEDDING_SINKRON = False
+        PESAN_SINKRONISASI_GALLERY = str(galat_muat)
         return False, f"Gagal memuat bobot model: {galat_muat}"
 
 
@@ -183,20 +219,31 @@ app.add_middleware(
 
 @app.get("/health")
 def periksa_kesehatan_service():
-    """Mengembalikan status kesiapan model dan jumlah aktor yang dimuat."""
-    siap, pesan_status = pastikan_model_hasil_training_siap()
+    """Mengembalikan status kesiapan model, sinkronisasi signature, dan jumlah aktor yang dimuat."""
+    siap, pesan_status = pastikan_model_hasil_training_siap(wajib_sinkron_manifest=True)
+    dimensi_aktif = int(getattr(MODEL_FACENET_AKTIF, "dimensi_embedding", DIMENSI_EMBEDDING_FACENET))
+    meta_model = {}
+    if MODEL_FACENET_AKTIF is not None and FILE_BOBOT_HASIL_TRAINING_FACENET.exists():
+        try:
+            meta_model = ambil_metadata_model_facenet_aktif(FILE_BOBOT_HASIL_TRAINING_FACENET)
+        except Exception:
+            meta_model = {}
     return {
-        "status": "ready",
+        "status": "ready" if siap else "not_ready",
         "models_trained": siap,
+        "gallery_synchronized": GALLERY_EMBEDDING_SINKRON,
+        "sync_message": PESAN_SINKRONISASI_GALLERY,
         "models_message": pesan_status,
         "service": "IndoLens YOLOv8 + FaceNet Recognition Service",
         "yolo_loaded": MODEL_YOLO_AKTIF is not None,
         "facenet_loaded": MODEL_FACENET_AKTIF is not None,
         "actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
         "actors_list": list(KAMUS_EMBEDDING_AKTOR_AKTIF.keys()),
-        "distance_threshold": ambil_batas_ambang_jarak_aktif(),
+        "distance_threshold": round(ambil_batas_ambang_jarak_aktif(), 4),
         "confidence_threshold": BATAS_CONFIDENCE_DETEKSI_YOLO,
-        "embedding_dim": DIMENSI_EMBEDDING_FACENET,
+        "embedding_dim": dimensi_aktif,
+        "model_signature": meta_model.get("model_signature"),
+        "preprocessing_signature": PREPROCESSING_SIGNATURE_AKTIF,
     }
 
 
@@ -228,16 +275,219 @@ def muat_manifest_embedding() -> dict:
     return {"actors": {}, "updated_at": 0}
 
 
+KUNCI_METADATA_ROOT_MANIFEST = (
+    "model_signature",
+    "preprocessing_signature",
+    "arsitektur",
+    "checkpoint_version",
+    "embedding_dim",
+    "model_source",
+    "pretrained_used",
+)
+
+
+def pertahankan_metadata_root_manifest(
+    data_manifest: dict,
+    sumber_manifest_lama: dict | None = None,
+) -> dict:
+    """
+    Memastikan metadata tingkat root (model_signature, preprocessing_signature, arsitektur,
+    checkpoint_version, embedding_dim, model_source, pretrained_used) tidak pernah hilang
+    atau terhapus ketika manifest.json diperbarui oleh sinkronisasi/penghapusan CAMP.
+    """
+    if isinstance(sumber_manifest_lama, dict):
+        for kunci_meta in KUNCI_METADATA_ROOT_MANIFEST:
+            if kunci_meta not in data_manifest and kunci_meta in sumber_manifest_lama:
+                data_manifest[kunci_meta] = sumber_manifest_lama[kunci_meta]
+
+    if "preprocessing_signature" not in data_manifest:
+        data_manifest["preprocessing_signature"] = PREPROCESSING_SIGNATURE_AKTIF
+
+    if MODEL_FACENET_AKTIF is not None and FILE_BOBOT_HASIL_TRAINING_FACENET.exists():
+        try:
+            meta_model = ambil_metadata_model_facenet_aktif(FILE_BOBOT_HASIL_TRAINING_FACENET)
+            if not data_manifest.get("model_signature") and meta_model.get("model_signature"):
+                data_manifest["model_signature"] = meta_model["model_signature"]
+            if not data_manifest.get("arsitektur") and meta_model.get("arsitektur"):
+                data_manifest["arsitektur"] = meta_model["arsitektur"]
+            if not data_manifest.get("checkpoint_version") and meta_model.get("checkpoint_version"):
+                data_manifest["checkpoint_version"] = meta_model["checkpoint_version"]
+            if not data_manifest.get("embedding_dim") and meta_model.get("dimensi_embedding"):
+                data_manifest["embedding_dim"] = int(meta_model["dimensi_embedding"])
+        except Exception:
+            pass
+
+    return data_manifest
+
+
 def simpan_manifest_embedding(data_manifest: dict):
-    """Menyimpan pembaruan manifest.json ke folder python/embeddings/."""
+    """Menyimpan pembaruan manifest.json ke folder python/embeddings/ sambil menjaga keutuhan metadata model."""
+    manifest_disk_lama = muat_manifest_embedding()
+    pertahankan_metadata_root_manifest(data_manifest, manifest_disk_lama)
     data_manifest["updated_at"] = time.time()
     PATH_MANIFEST_EMBEDDING.parent.mkdir(parents=True, exist_ok=True)
     PATH_MANIFEST_EMBEDDING.write_text(json.dumps(data_manifest, indent=2), encoding="utf-8")
 
 
+def apakah_file_embedding_penelitian(
+    slug_aktor: str,
+    nama_file_npy: str,
+    meta_aktor_manifest: dict | None = None,
+) -> bool:
+    """
+    Menentukan apakah sebuah file .npy merupakan milik gallery penelitian (Tahap 03)
+    yang wajib dilindungi dari penghapusan/prune oleh sinkronisasi CAMP.
+    """
+    nama_bersih = str(nama_file_npy).strip()
+    if isinstance(meta_aktor_manifest, dict):
+        set_penelitian = set(meta_aktor_manifest.get("research_files", []) or [])
+        set_train = set(meta_aktor_manifest.get("train_files", []) or [])
+        set_val = set(meta_aktor_manifest.get("val_files", []) or [])
+        set_camp = set(meta_aktor_manifest.get("camp_files", []) or [])
+        if nama_bersih in (set_penelitian | set_train | set_val):
+            return True
+        if nama_bersih in set_camp:
+            return False
+        # Fallback untuk manifest lama sebelum kolom research_files tersedia:
+        # bila belum ada research_files, file lama di 'files' yang bukan camp_files dilindungi
+        if not set_penelitian and nama_bersih in set(meta_aktor_manifest.get("files", []) or []):
+            return True
+
+    awalan_underscore = f"{slug_aktor}_"
+    awalan_strip = f"{slug_aktor.replace('_', '-')}-"
+    return nama_bersih.startswith(awalan_underscore) or nama_bersih.startswith(awalan_strip)
+
+
+def sinkronkan_manifest_dan_prune_camp_aktor(
+    slug_aktor: str,
+    nama_lengkap: str,
+    id_aktor_resmi: int | None,
+    folder_aktor: Path,
+    set_nama_file_camp_aktif: set[str],
+    hapus_file_tidak_terdaftar: bool,
+    data_manifest: dict,
+) -> list[str]:
+    """
+    Menghapus hanya file .npy milik CAMP yang sudah tidak terdaftar (apabila prune_unlisted=True)
+    tanpa pernah menyentuh file embedding penelitian (research_files / train_files / val_files),
+    lalu memperbarui struktur kepemilikan file pada data_manifest.
+    """
+    peta_aktor = data_manifest.setdefault("actors", {})
+    meta_lama = peta_aktor.get(slug_aktor, {}) if isinstance(peta_aktor.get(slug_aktor), dict) else {}
+
+    file_terhapus: list[str] = []
+    if hapus_file_tidak_terdaftar and folder_aktor.exists():
+        for file_lama in sorted(folder_aktor.glob("*.npy")):
+            nama_file = file_lama.name
+            if apakah_file_embedding_penelitian(slug_aktor, nama_file, meta_lama):
+                continue
+            if nama_file not in set_nama_file_camp_aktif:
+                file_lama.unlink(missing_ok=True)
+                file_terhapus.append(nama_file)
+
+    semua_file_disk = sorted([f.name for f in folder_aktor.glob("*.npy")]) if folder_aktor.exists() else []
+    daftar_research = [
+        nama for nama in semua_file_disk if apakah_file_embedding_penelitian(slug_aktor, nama, meta_lama)
+    ]
+    set_research = set(daftar_research)
+    daftar_camp = [nama for nama in semua_file_disk if nama not in set_research]
+
+    meta_baru = dict(meta_lama)
+    meta_baru.update(
+        {
+            "actor_id": id_aktor_resmi,
+            "full_name": nama_lengkap,
+            "slug": slug_aktor,
+            "files": semua_file_disk,
+            "research_files": daftar_research,
+            "camp_files": daftar_camp,
+            "total_embeddings": len(semua_file_disk),
+        }
+    )
+    peta_aktor[slug_aktor] = meta_baru
+    pertahankan_metadata_root_manifest(data_manifest)
+    return file_terhapus
+
+
+def bersihkan_embedding_yatim_berbasis_kepemilikan(
+    daftar_aktor_aktif: list[dict],
+    folder_embedding: Path,
+    data_manifest: dict,
+) -> dict:
+    """
+    Membersihkan embedding yatim (orphaned) yang sudah tidak terdaftar aktif di MySQL CAMP
+    berdasarkan kepemilikan file (research_files vs camp_files):
+    - Untuk aktor penelitian yang tidak ada di daftar_aktor_aktif MySQL: seluruh camp_files miliknya
+      dibersihkan, sedangkan seluruh research_files (train_files / val_files) tetap dilindungi 100%.
+    - Untuk folder non-penelitian yang tidak memiliki research_files: folder dan entri manifest dihapus.
+    """
+    set_slug_mysql_aktif = set()
+    for item_aktor in daftar_aktor_aktif:
+        if not isinstance(item_aktor, dict):
+            continue
+        nama_resmi = ambil_nama_resmi_aktor_target(
+            item_aktor.get("full_name") or item_aktor.get("actor_slug") or ""
+        )
+        if nama_resmi:
+            slug = normalisasi_slug_identitas_aktor(nama_resmi)
+            if slug in PETA_SLUG_AKTOR_TARGET_RESMI:
+                set_slug_mysql_aktif.add(slug)
+
+    peta_aktor_manifest = data_manifest.setdefault("actors", {})
+    folder_yatim_dihapus: list[str] = []
+    file_camp_yatim_dihapus: dict[str, list[str]] = {}
+    manifest_berubah = False
+
+    if folder_embedding.exists():
+        for item_folder in sorted(folder_embedding.iterdir()):
+            if not item_folder.is_dir() or item_folder.name.startswith("."):
+                continue
+            slug_folder = item_folder.name
+            if slug_folder in set_slug_mysql_aktif:
+                continue
+
+            if slug_folder in PETA_SLUG_AKTOR_TARGET_RESMI:
+                nama_resmi = PETA_SLUG_AKTOR_TARGET_RESMI[slug_folder]
+                id_resmi = PETA_ID_AKTOR_TARGET_RESMI.get(slug_folder)
+                terhapus_camp = sinkronkan_manifest_dan_prune_camp_aktor(
+                    slug_aktor=slug_folder,
+                    nama_lengkap=nama_resmi,
+                    id_aktor_resmi=id_resmi,
+                    folder_aktor=item_folder,
+                    set_nama_file_camp_aktif=set(),
+                    hapus_file_tidak_terdaftar=True,
+                    data_manifest=data_manifest,
+                )
+                if terhapus_camp:
+                    file_camp_yatim_dihapus[slug_folder] = terhapus_camp
+                    manifest_berubah = True
+            else:
+                shutil.rmtree(str(item_folder), ignore_errors=True)
+                folder_yatim_dihapus.append(slug_folder)
+                if slug_folder in peta_aktor_manifest:
+                    del peta_aktor_manifest[slug_folder]
+                    manifest_berubah = True
+
+    for slug_lama in list(peta_aktor_manifest.keys()):
+        if slug_lama not in set_slug_mysql_aktif and slug_lama not in PETA_SLUG_AKTOR_TARGET_RESMI:
+            del peta_aktor_manifest[slug_lama]
+            manifest_berubah = True
+
+    pertahankan_metadata_root_manifest(data_manifest)
+    return {
+        "pruned_orphans": folder_yatim_dihapus,
+        "pruned_camp_files": file_camp_yatim_dihapus,
+        "active_mysql_actors": sorted(set_slug_mysql_aktif),
+        "manifest_changed": manifest_berubah,
+    }
+
+
 @app.post("/prune-orphaned-actors")
 async def bersihkan_aktor_yatim_endpoint(request: Request):
-    """Menghapus folder embedding aktor yang sudah tidak terdaftar aktif di database MySQL."""
+    """
+    Membersihkan folder non-target yatim serta file camp_files yatim pada aktor yang tidak lagi
+    terdaftar aktif di MySQL, sambil melindungi seluruh research_files milik 7 aktor penelitian.
+    """
     global KAMUS_EMBEDDING_AKTOR_AKTIF
     try:
         isi_body = await request.json()
@@ -245,39 +495,36 @@ async def bersihkan_aktor_yatim_endpoint(request: Request):
         return {"status": "error", "message": "Body JSON tidak valid"}
 
     daftar_aktor_aktif = isi_body.get("active_actors", [])
-    set_slug_aktif = set()
-    for item_aktor in daftar_aktor_aktif:
-        slug = item_aktor.get("actor_slug")
-        if not slug and item_aktor.get("full_name"):
-            slug = re.sub(r"[^a-zA-Z0-9]+", "_", item_aktor["full_name"]).lower().strip("_")
-        if slug:
-            set_slug_aktif.add(slug)
-
     folder_embedding = BASE_DIR / "embeddings"
-    daftar_dihapus = []
-    if folder_embedding.exists():
-        for item_folder in list(folder_embedding.iterdir()):
-            if item_folder.is_dir() and not item_folder.name.startswith("."):
-                if item_folder.name not in set_slug_aktif:
-                    shutil.rmtree(str(item_folder), ignore_errors=True)
-                    daftar_dihapus.append(item_folder.name)
-                    KAMUS_EMBEDDING_AKTOR_AKTIF.pop(item_folder.name, None)
-
     manifest = muat_manifest_embedding()
-    peta_aktor = manifest.get("actors", {})
-    berubah = False
-    for slug_lama in list(peta_aktor.keys()):
-        if slug_lama not in set_slug_aktif:
-            del peta_aktor[slug_lama]
-            berubah = True
-    if berubah:
-        manifest["actors"] = peta_aktor
+
+    hasil_prune = bersihkan_embedding_yatim_berbasis_kepemilikan(
+        daftar_aktor_aktif=daftar_aktor_aktif,
+        folder_embedding=folder_embedding,
+        data_manifest=manifest,
+    )
+
+    for slug_hapus in hasil_prune["pruned_orphans"]:
+        KAMUS_EMBEDDING_AKTOR_AKTIF.pop(slug_hapus, None)
+
+    for slug_camp_bersih in hasil_prune["pruned_camp_files"]:
+        nama_resmi = PETA_SLUG_AKTOR_TARGET_RESMI.get(slug_camp_bersih)
+        koleksi_baru = muat_embedding_satu_aktor(
+            slug_camp_bersih,
+            folder_dasar_embedding=folder_embedding,
+            nama_lengkap_aktor=nama_resmi,
+        )
+        if koleksi_baru:
+            KAMUS_EMBEDDING_AKTOR_AKTIF[slug_camp_bersih] = koleksi_baru
+
+    if hasil_prune["manifest_changed"]:
         simpan_manifest_embedding(manifest)
 
     return {
         "status": "success",
-        "pruned_orphans": daftar_dihapus,
-        "active_actors_count": len(set_slug_aktif),
+        "pruned_orphans": hasil_prune["pruned_orphans"],
+        "pruned_camp_files": hasil_prune["pruned_camp_files"],
+        "active_actors_count": len(hasil_prune["active_mysql_actors"]),
         "total_actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
     }
 
@@ -295,10 +542,27 @@ async def sinkronkan_embedding_aktor_endpoint(request: Request):
         return {"status": "error", "message": "Body JSON tidak valid"}
 
     id_aktor = isi_body.get("actor_id")
-    nama_lengkap = str(isi_body.get("full_name", "")).strip()
+    nama_input = str(isi_body.get("full_name", "")).strip()
     paksa_hitung_ulang = bool(isi_body.get("force", False))
-    if not nama_lengkap:
+    hapus_file_tidak_terdaftar = bool(isi_body.get("prune_unlisted", False))
+    if not nama_input:
         return {"status": "error", "message": "Field full_name wajib diisi"}
+
+    nama_lengkap = ambil_nama_resmi_aktor_target(nama_input)
+    if nama_lengkap is None:
+        return {
+            "status": "skipped",
+            "in_active_experiment": False,
+            "actor_id": id_aktor,
+            "full_name": nama_input,
+            "generated_count": 0,
+            "total_embeddings_for_actor": 0,
+            "total_actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
+            "message": (
+                f"Aktor '{nama_input}' tersimpan di aplikasi, namun dilewati dari gallery reference "
+                "karena belum termasuk dalam scope model eksperimen aktif (7 aktor target)."
+            ),
+        }
 
     siap, pesan_model = pastikan_model_hasil_training_siap()
     if not siap:
@@ -308,14 +572,19 @@ async def sinkronkan_embedding_aktor_endpoint(request: Request):
     if not daftar_gambar and "image_id" in isi_body and "image_path" in isi_body:
         daftar_gambar = [{"image_id": isi_body["image_id"], "image_path": isi_body["image_path"]}]
 
-    slug_aktor = re.sub(r"[^a-zA-Z0-9]+", "_", nama_lengkap).lower().strip("_")
+    slug_aktor = normalisasi_slug_identitas_aktor(nama_lengkap)
+    id_aktor_resmi = PETA_ID_AKTOR_TARGET_RESMI.get(slug_aktor, id_aktor)
     folder_aktor = BASE_DIR / "embeddings" / slug_aktor
     folder_aktor.mkdir(parents=True, exist_ok=True)
+    dimensi_aktif = int(getattr(MODEL_FACENET_AKTIF, "dimensi_embedding", DIMENSI_EMBEDDING_FACENET))
+
+    manifest = muat_manifest_embedding()
+    meta_aktor_lama = manifest.get("actors", {}).get(slug_aktor, {})
 
     daftar_berhasil = []
     daftar_tanpa_wajah = []
     daftar_tidak_ditemukan = []
-    set_nama_file_aktif = set()
+    set_nama_file_camp_aktif = set()
 
     for item_gbr in daftar_gambar:
         id_gambar = item_gbr.get("image_id")
@@ -323,13 +592,17 @@ async def sinkronkan_embedding_aktor_endpoint(request: Request):
         if not path_gbr_str or id_gambar is None:
             continue
 
-        file_npy_target = folder_aktor / f"{id_gambar}.npy"
-        set_nama_file_aktif.add(f"{id_gambar}.npy")
+        nama_file_kandidat = f"{id_gambar}.npy"
+        if apakah_file_embedding_penelitian(slug_aktor, nama_file_kandidat, meta_aktor_lama):
+            nama_file_kandidat = f"camp_{id_gambar}.npy"
+
+        file_npy_target = folder_aktor / nama_file_kandidat
+        set_nama_file_camp_aktif.add(nama_file_kandidat)
 
         if not paksa_hitung_ulang and file_npy_target.exists():
             try:
                 emb_lama = np.load(str(file_npy_target))
-                if len(emb_lama) == DIMENSI_EMBEDDING_FACENET:
+                if len(emb_lama) == dimensi_aktif:
                     daftar_berhasil.append(id_gambar)
                     continue
             except Exception:
@@ -356,33 +629,29 @@ async def sinkronkan_embedding_aktor_endpoint(request: Request):
             daftar_tanpa_wajah.append(id_gambar)
             continue
 
-        vektor_512d = ekstrak_embedding_wajah_tahan_tolehan(potongan_wajah)
-        if vektor_512d is not None and len(vektor_512d) == DIMENSI_EMBEDDING_FACENET:
-            np.save(str(file_npy_target), vektor_512d.astype(np.float32))
+        vektor_wajah = ekstrak_embedding_wajah_tahan_tolehan(potongan_wajah)
+        if vektor_wajah is not None and len(vektor_wajah) == dimensi_aktif:
+            np.save(str(file_npy_target), vektor_wajah.astype(np.float32))
             daftar_berhasil.append(id_gambar)
         else:
             daftar_tanpa_wajah.append(id_gambar)
 
-    file_terhapus = []
-    if daftar_gambar:
-        for file_lama in list(folder_aktor.glob("*.npy")):
-            if file_lama.name not in set_nama_file_aktif:
-                file_lama.unlink(missing_ok=True)
-                file_terhapus.append(file_lama.name)
-
-    manifest = muat_manifest_embedding()
-    manifest.setdefault("actors", {})[slug_aktor] = {
-        "actor_id": id_aktor,
-        "full_name": nama_lengkap,
-        "slug": slug_aktor,
-        "files": sorted([f.name for f in folder_aktor.glob("*.npy")]),
-    }
+    file_terhapus = sinkronkan_manifest_dan_prune_camp_aktor(
+        slug_aktor=slug_aktor,
+        nama_lengkap=nama_lengkap,
+        id_aktor_resmi=id_aktor_resmi,
+        folder_aktor=folder_aktor,
+        set_nama_file_camp_aktif=set_nama_file_camp_aktif,
+        hapus_file_tidak_terdaftar=bool(daftar_gambar and hapus_file_tidak_terdaftar),
+        data_manifest=manifest,
+    )
     simpan_manifest_embedding(manifest)
 
     KAMUS_EMBEDDING_AKTOR_AKTIF[slug_aktor] = muat_embedding_satu_aktor(
         slug_aktor,
         folder_dasar_embedding=BASE_DIR / "embeddings",
         nama_lengkap_aktor=nama_lengkap,
+        dimensi_diharapkan=dimensi_aktif,
     )
 
     return {
@@ -402,34 +671,61 @@ async def sinkronkan_embedding_aktor_endpoint(request: Request):
 
 @app.delete("/delete-actor-embedding")
 async def hapus_satu_embedding_aktor_endpoint(request: Request):
-    """Menghapus satu file .npy referensi ketika foto wajah dihapus pada halaman Camp."""
+    """Menghapus satu file .npy milik CAMP ketika foto wajah dihapus pada halaman Camp tanpa menyentuh file penelitian."""
     global KAMUS_EMBEDDING_AKTOR_AKTIF
     try:
         isi_body = await request.json()
     except Exception:
         return {"status": "error", "message": "Body JSON tidak valid"}
 
-    nama_lengkap = str(isi_body.get("full_name", "")).strip()
+    nama_input = str(isi_body.get("full_name", "")).strip()
     id_gambar = isi_body.get("image_id")
-    if not nama_lengkap or id_gambar is None:
+    if not nama_input or id_gambar is None:
         return {"status": "error", "message": "Field full_name dan image_id wajib diisi"}
 
-    slug_aktor = re.sub(r"[^a-zA-Z0-9]+", "_", nama_lengkap).lower().strip("_")
-    file_target = BASE_DIR / "embeddings" / slug_aktor / f"{id_gambar}.npy"
+    nama_lengkap = ambil_nama_resmi_aktor_target(nama_input)
+    if nama_lengkap is None:
+        return {
+            "status": "skipped",
+            "in_active_experiment": False,
+            "deleted": False,
+            "actor_slug": normalisasi_slug_identitas_aktor(nama_input),
+            "remaining_embeddings": 0,
+            "total_actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
+        }
 
-    berhasil_hapus = False
-    if file_target.exists():
-        file_target.unlink()
-        berhasil_hapus = True
-
+    slug_aktor = normalisasi_slug_identitas_aktor(nama_lengkap)
     manifest = muat_manifest_embedding()
-    if slug_aktor in manifest.get("actors", {}):
-        daftar_file = manifest["actors"][slug_aktor].get("files", [])
-        nama_npy = f"{id_gambar}.npy"
-        if nama_npy in daftar_file:
-            daftar_file.remove(nama_npy)
-            manifest["actors"][slug_aktor]["files"] = daftar_file
-            simpan_manifest_embedding(manifest)
+    meta_aktor_lama = manifest.get("actors", {}).get(slug_aktor, {})
+
+    nama_npy = f"{id_gambar}.npy"
+    folder_aktor = BASE_DIR / "embeddings" / slug_aktor
+    file_target = folder_aktor / nama_npy
+    file_camp_alternatif = folder_aktor / f"camp_{id_gambar}.npy"
+
+    # Melindungi file embedding penelitian (research_files / train_files / val_files) dari penghapusan CAMP
+    adalah_file_penelitian = apakah_file_embedding_penelitian(slug_aktor, nama_npy, meta_aktor_lama)
+    berhasil_hapus = False
+    nama_terhapus = None
+
+    if adalah_file_penelitian and file_camp_alternatif.exists():
+        file_camp_alternatif.unlink(missing_ok=True)
+        berhasil_hapus = True
+        nama_terhapus = file_camp_alternatif.name
+    elif file_target.exists() and not adalah_file_penelitian:
+        file_target.unlink(missing_ok=True)
+        berhasil_hapus = True
+        nama_terhapus = nama_npy
+
+    if berhasil_hapus and slug_aktor in manifest.get("actors", {}):
+        meta_aktor = manifest["actors"][slug_aktor]
+        for kunci_daftar in ("files", "camp_files"):
+            daftar_file = meta_aktor.get(kunci_daftar, [])
+            if isinstance(daftar_file, list) and nama_terhapus in daftar_file:
+                daftar_file.remove(nama_terhapus)
+                meta_aktor[kunci_daftar] = daftar_file
+        meta_aktor["total_embeddings"] = len(meta_aktor.get("files", []))
+        simpan_manifest_embedding(manifest)
 
     koleksi_baru = muat_embedding_satu_aktor(
         slug_aktor,
@@ -442,8 +738,9 @@ async def hapus_satu_embedding_aktor_endpoint(request: Request):
         KAMUS_EMBEDDING_AKTOR_AKTIF.pop(slug_aktor, None)
 
     return {
-        "status": "success",
+        "status": "protected" if (adalah_file_penelitian and not berhasil_hapus) else "success",
         "deleted": berhasil_hapus,
+        "protected_research_file": bool(adalah_file_penelitian and not berhasil_hapus),
         "actor_slug": slug_aktor,
         "remaining_embeddings": len(KAMUS_EMBEDDING_AKTOR_AKTIF.get(slug_aktor, [])),
         "total_actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
@@ -459,29 +756,50 @@ async def hapus_seluruh_aktor_endpoint(request: Request):
     except Exception:
         return {"status": "error", "message": "Body JSON tidak valid"}
 
-    nama_lengkap = str(isi_body.get("full_name", "")).strip()
-    if not nama_lengkap:
+    nama_input = str(isi_body.get("full_name", "")).strip()
+    if not nama_input:
         return {"status": "error", "message": "Field full_name wajib diisi"}
 
-    slug_aktor = re.sub(r"[^a-zA-Z0-9]+", "_", nama_lengkap).lower().strip("_")
+    nama_lengkap = ambil_nama_resmi_aktor_target(nama_input)
+    if nama_lengkap is None:
+        return {
+            "status": "skipped",
+            "in_active_experiment": False,
+            "deleted": False,
+            "actor_slug": normalisasi_slug_identitas_aktor(nama_input),
+            "total_actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
+        }
+
+    slug_aktor = normalisasi_slug_identitas_aktor(nama_lengkap)
+    id_aktor_resmi = PETA_ID_AKTOR_TARGET_RESMI.get(slug_aktor)
     folder_aktor = BASE_DIR / "embeddings" / slug_aktor
-
-    berhasil_hapus = False
-    if folder_aktor.exists():
-        shutil.rmtree(str(folder_aktor), ignore_errors=True)
-        berhasil_hapus = True
-
     manifest = muat_manifest_embedding()
-    if slug_aktor in manifest.get("actors", {}):
-        del manifest["actors"][slug_aktor]
-        simpan_manifest_embedding(manifest)
 
-    KAMUS_EMBEDDING_AKTOR_AKTIF.pop(slug_aktor, None)
+    # Membersihkan hanya camp_files milik aktor tersebut sementara seluruh research_files dilindungi
+    terhapus_camp = sinkronkan_manifest_dan_prune_camp_aktor(
+        slug_aktor=slug_aktor,
+        nama_lengkap=nama_lengkap,
+        id_aktor_resmi=id_aktor_resmi,
+        folder_aktor=folder_aktor,
+        set_nama_file_camp_aktif=set(),
+        hapus_file_tidak_terdaftar=True,
+        data_manifest=manifest,
+    )
+    if terhapus_camp:
+        simpan_manifest_embedding(manifest)
+        KAMUS_EMBEDDING_AKTOR_AKTIF[slug_aktor] = muat_embedding_satu_aktor(
+            slug_aktor,
+            folder_dasar_embedding=BASE_DIR / "embeddings",
+            nama_lengkap_aktor=nama_lengkap,
+        )
 
     return {
-        "status": "success",
-        "deleted": berhasil_hapus,
+        "status": "protected",
+        "in_active_experiment": True,
+        "deleted": False,
+        "pruned_camp_files": terhapus_camp,
         "actor_slug": slug_aktor,
+        "message": "Embedding penelitian milik 7 aktor eksperimen dilindungi; hanya file tambahan CAMP yang dibersihkan.",
         "total_actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
     }
 
@@ -504,9 +822,10 @@ def muat_ulang_semua_embedding_endpoint():
 @app.post("/detect")
 async def deteksi_dan_kenali_wajah_endpoint(request: Request):
     """
-    Menerima frame kamera dari browser, mendeteksi kotak wajah dengan YOLOv8 (margin 12%),
-    mengekstrak vektor embedding 512-D tahan-tolehan dengan FaceNet di GPU RTX 4060,
-    dan mencari kecocokan aktor terdekat menggunakan Euclidean Distance.
+    Menerima frame kamera dari browser, mendeteksi kotak wajah dengan YOLOv8 (margin persegi 8%, min bbox 48x48),
+    menampilkan kotak wajah < 48x48 atau crop tepi tidak valid sebagai Unknown (face_too_small / skipped_invalid_crop),
+    mengekstrak vektor embedding tahan-tolehan dengan FaceNet di GPU RTX 4060,
+    dan mengembalikan telemetri pencocokan 4 desimal lengkap tanpa penalti jarak palsu.
     """
     waktu_mulai_total = time.perf_counter()
 
@@ -519,18 +838,19 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
             "faces": [],
         }
 
-    siap, pesan_model = pastikan_model_hasil_training_siap()
+    siap, pesan_model = pastikan_model_hasil_training_siap(wajib_sinkron_manifest=True)
     if not siap:
         return {
             "status": "success",
             "models_trained": False,
+            "gallery_synchronized": GALLERY_EMBEDDING_SINKRON,
             "message": pesan_model,
             "faces_count": 0,
             "facenet_processed_count": 0,
             "known_faces_count": 0,
             "unknown_faces_count": 0,
             "faces": [],
-            "frame_dimensions": [640, 480],
+            "frame_dimensions": [960, 540],
             "inference_time_ms": 0.0,
             "yolo_time_ms": 0.0,
             "facenet_time_ms": 0.0,
@@ -557,36 +877,49 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
         }
 
     tinggi_frame, lebar_frame = gambar_bgr.shape[:2]
-    batas_ambang_aktif = ambil_batas_ambang_jarak_aktif()
+    batas_ambang_aktif = round(ambil_batas_ambang_jarak_aktif(), 4)
+    dimensi_aktif = int(getattr(MODEL_FACENET_AKTIF, "dimensi_embedding", DIMENSI_EMBEDDING_FACENET))
 
     waktu_mulai_yolo = time.perf_counter()
-    daftar_deteksi_yolo = prediksi_wajah_pada_frame(gambar_bgr, rasio_margin_crop=RASIO_MARGIN_CROP_WAJAH)
+    daftar_deteksi_yolo = prediksi_wajah_pada_frame(
+        gambar_bgr,
+        rasio_margin_crop=RASIO_MARGIN_CROP_WAJAH,
+        sertakan_deteksi_ditolak=True,
+    )
     durasi_yolo_ms = round((time.perf_counter() - waktu_mulai_yolo) * 1000, 2)
 
     daftar_wajah_keluaran = []
     waktu_mulai_facenet = time.perf_counter()
     total_durasi_matching_ms = 0.0
 
-    for indeks_wajah, item_deteksi in enumerate(daftar_deteksi_yolo):
+    for item_deteksi in daftar_deteksi_yolo:
         koordinat_bbox = item_deteksi["bbox"]
         skor_confidence = float(item_deteksi["confidence"])
         potongan_wajah = item_deteksi.get("crop")
+        status_crop = str(item_deteksi.get("crop_status", "valid"))
 
         data_satu_wajah = {
             "bbox": koordinat_bbox,
             "confidence": round(skor_confidence, 4),
             "embedding_dim": 0,
             "embedding": None,
-            "facenet_status": "no_crop",
+            "facenet_status": status_crop if status_crop != "valid" else "no_crop",
             "actor": "Unknown",
-            "distance": 999.0,
+            "candidate_actor": None,
+            "distance": None,
+            "match_score": None,
+            "threshold": batas_ambang_aktif,
+            "second_actor": None,
+            "second_score": None,
+            "margin_diff": None,
             "status": "unknown",
+            "rejection_reason": status_crop if status_crop != "valid" else "no_crop",
         }
 
-        if potongan_wajah is not None and getattr(potongan_wajah, "size", 0) > 0:
+        if status_crop == "valid" and potongan_wajah is not None and getattr(potongan_wajah, "size", 0) > 0:
             try:
                 vektor_embedding_wajah = ekstrak_embedding_wajah_tahan_tolehan(potongan_wajah)
-                if vektor_embedding_wajah is not None and len(vektor_embedding_wajah) == DIMENSI_EMBEDDING_FACENET:
+                if vektor_embedding_wajah is not None and len(vektor_embedding_wajah) == dimensi_aktif:
                     data_satu_wajah["embedding_dim"] = int(len(vektor_embedding_wajah))
                     data_satu_wajah["facenet_status"] = "success"
 
@@ -601,12 +934,21 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
                     data_satu_wajah["actor"] = (
                         hasil_pencocokan["actor"] if hasil_pencocokan["status"] == "known" else "Unknown"
                     )
+                    data_satu_wajah["candidate_actor"] = hasil_pencocokan.get("candidate_actor")
                     data_satu_wajah["distance"] = hasil_pencocokan["distance"]
+                    data_satu_wajah["match_score"] = hasil_pencocokan["match_score"]
+                    data_satu_wajah["threshold"] = hasil_pencocokan["threshold"]
+                    data_satu_wajah["second_actor"] = hasil_pencocokan.get("second_actor")
+                    data_satu_wajah["second_score"] = hasil_pencocokan.get("second_score")
+                    data_satu_wajah["margin_diff"] = hasil_pencocokan.get("margin_diff")
                     data_satu_wajah["status"] = hasil_pencocokan["status"]
+                    data_satu_wajah["rejection_reason"] = hasil_pencocokan.get("rejection_reason")
                 else:
                     data_satu_wajah["facenet_status"] = "invalid_dimension"
+                    data_satu_wajah["rejection_reason"] = "invalid_dimension"
             except Exception as galat_fn:
                 data_satu_wajah["facenet_status"] = f"error: {galat_fn}"
+                data_satu_wajah["rejection_reason"] = "facenet_exception"
 
         daftar_wajah_keluaran.append(data_satu_wajah)
 
@@ -619,6 +961,7 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
     return {
         "status": "success",
         "models_trained": True,
+        "gallery_synchronized": GALLERY_EMBEDDING_SINKRON,
         "faces_count": len(daftar_wajah_keluaran),
         "facenet_processed_count": jumlah_terproses,
         "known_faces_count": jumlah_dikenali,

@@ -23,4 +23,16 @@ return [
     // Process timeout in seconds. 0 = unlimited (recommended for long videos).
     'process_timeout' => 0,
 
+    // Daftar 7 identitas aktor untuk scope eksperimen AI (training & gallery recognition) saat ini.
+    // Hanya membatasi layer eksperimen AI dan tidak membatasi manajemen aktor dinamis pada aplikasi/CAMP.
+    'experiment_target_actors' => [
+        'Bayu Eko Moektito',
+        'Brandon Salim',
+        'Iko Uwais',
+        'Joshua Suherman',
+        'Reza Rahadian',
+        'Tutus Thomson',
+        'Yudha Keling',
+    ],
+
 ];

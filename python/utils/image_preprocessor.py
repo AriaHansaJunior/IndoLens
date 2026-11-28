@@ -9,10 +9,11 @@ from config.dataset import UKURAN_RESOLUSI_WAJAH_FACENET
 def ubah_ukuran_piksel_wajah(
     gambar_input,
     ukuran_target: tuple[int, int] = UKURAN_RESOLUSI_WAJAH_FACENET,
+    wajib_persegi: bool = True,
 ) -> np.ndarray:
     """
-    Mengubah ukuran potongan gambar wajah menjadi resolusi standar 160x160 piksel sambil menjaga rasio aspek asli
-    menggunakan bantalan tepi simetris (letterbox padding) agar wajah miring/profil tidak terdistorsi gepeng.
+    Mengubah ukuran potongan gambar wajah persegi (1:1 dari gambar sumber) menjadi resolusi standar 160x160 piksel
+    tanpa menambahkan padding buatan cv2.BORDER_REPLICATE dan tanpa meregangkan rasio aspek wajah.
     Hasil array dikirimkan ke normalisasi_piksel_standar() sebelum masuk ke jaringan FaceNet.
     """
     if isinstance(gambar_input, Image.Image):
@@ -20,37 +21,29 @@ def ubah_ukuran_piksel_wajah(
     else:
         array_gambar = np.asarray(gambar_input, dtype=np.uint8)
 
+    if array_gambar.size == 0 or array_gambar.ndim < 2:
+        raise ValueError("Input gambar_input kosong atau tidak memiliki dimensi spasial yang valid.")
+
     tinggi_asal, lebar_asal = array_gambar.shape[:2]
-    lebar_target, tinggi_target = int(ukuran_target[0]), int(ukuran_target[1])
+    if tinggi_asal <= 0 or lebar_asal <= 0:
+        raise ValueError("Dimensi tinggi dan lebar gambar_input harus lebih besar dari 0.")
 
-    # Menambahkan padding tepi agar rasio persegi 1:1 terjaga tanpa memotong fitur wajah ataupun menarik proporsi wajah
-    if tinggi_asal != lebar_asal and tinggi_asal > 0 and lebar_asal > 0:
-        sisi_maks = max(tinggi_asal, lebar_asal)
-        pad_atas = (sisi_maks - tinggi_asal) // 2
-        pad_bawah = sisi_maks - tinggi_asal - pad_atas
-        pad_kiri = (sisi_maks - lebar_asal) // 2
-        pad_kanan = sisi_maks - lebar_asal - pad_kiri
-        array_persegi = cv2.copyMakeBorder(
-            array_gambar,
-            pad_atas,
-            pad_bawah,
-            pad_kiri,
-            pad_kanan,
-            borderType=cv2.BORDER_REPLICATE,
+    if wajib_persegi and tinggi_asal != lebar_asal:
+        raise ValueError(
+            f"Kontrak crop persegi dilanggar (ukuran input {lebar_asal}x{tinggi_asal} bukan 1:1). "
+            "Gunakan potong_kotak_wajah_dengan_margin() pada gambar sumber tanpa padding BORDER_REPLICATE."
         )
-    else:
-        array_persegi = array_gambar
 
-    tinggi_persegi, lebar_persegi = array_persegi.shape[:2]
+    lebar_target, tinggi_target = int(ukuran_target[0]), int(ukuran_target[1])
 
     # Menggunakan interpolasi INTER_AREA saat memperkecil gambar dan INTER_LINEAR saat memperbesar gambar
     metode_interpolasi = (
         cv2.INTER_AREA
-        if (tinggi_persegi > tinggi_target or lebar_persegi > lebar_target)
+        if (tinggi_asal > tinggi_target or lebar_asal > lebar_target)
         else cv2.INTER_LINEAR
     )
     gambar_160x160 = cv2.resize(
-        array_persegi,
+        array_gambar,
         (lebar_target, tinggi_target),
         interpolation=metode_interpolasi,
     )
@@ -101,19 +94,21 @@ def normalisasi_piksel_standar(gambar_rgb_160x160) -> np.ndarray:
 
 def buat_augmentasi_citra_wajah(gambar_rgb_160x160: np.ndarray) -> dict[str, np.ndarray]:
     """
-    Menghasilkan variasi augmentasi piksel wajah 160x160 (cermin horizontal, rotasi kemiringan kepala +-8 derajat,
-    dan perubahan pencahayaan terang/redup) untuk memperkaya data latih FaceNet Triplet Loss pada Tahap 03 & Tahap 04
-    agar model tetap mengenali wajah aktor ketika agak menoleh atau pencahayaan berubah.
+    Menghasilkan variasi augmentasi piksel wajah 160x160 khusus subset Train:
+    - asli, flip_horizontal, rotasi_kiri (+7 derajat), rotasi_kanan (-7 derajat),
+    - gamma_bayangan (kurva gamma non-linear + gradien pencahayaan arah samping yang bertahan setelah Z-Score),
+    - degradasi_resolusi (downscale INTER_AREA ke 96x96 lalu upscale INTER_LINEAR ke 160x160 untuk menyamakan
+      karakteristik ketajaman antara foto aktor, foto random 128x128, dan tangkapan kamera).
     """
     citra_dasar = np.asarray(gambar_rgb_160x160, dtype=np.uint8)
     tinggi_citra, lebar_citra = citra_dasar.shape[:2]
     titik_pusat = (lebar_citra / 2.0, tinggi_citra / 2.0)
 
-    # Membalik piksel secara horizontal (kiri ke kanan) untuk mensimulasikan arah tolehan berlawanan
+    # Membalik piksel secara horizontal (kiri ke kanan) untuk mensimulasikan cermin horizontal
     citra_flip_horizontal = cv2.flip(citra_dasar, 1)
 
-    # Memutar citra sebesar +8 derajat dan -8 derajat dengan mode pengisian tepi reflektif
-    matriks_rotasi_kiri = cv2.getRotationMatrix2D(titik_pusat, 8.0, 1.0)
+    # Memutar citra sebesar +7 derajat dan -7 derajat dengan mode pengisian tepi reflektif
+    matriks_rotasi_kiri = cv2.getRotationMatrix2D(titik_pusat, 7.0, 1.0)
     citra_rotasi_kiri = cv2.warpAffine(
         citra_dasar,
         matriks_rotasi_kiri,
@@ -122,7 +117,7 @@ def buat_augmentasi_citra_wajah(gambar_rgb_160x160: np.ndarray) -> dict[str, np.
         borderMode=cv2.BORDER_REFLECT_101,
     )
 
-    matriks_rotasi_kanan = cv2.getRotationMatrix2D(titik_pusat, -8.0, 1.0)
+    matriks_rotasi_kanan = cv2.getRotationMatrix2D(titik_pusat, -7.0, 1.0)
     citra_rotasi_kanan = cv2.warpAffine(
         citra_dasar,
         matriks_rotasi_kanan,
@@ -131,17 +126,27 @@ def buat_augmentasi_citra_wajah(gambar_rgb_160x160: np.ndarray) -> dict[str, np.
         borderMode=cv2.BORDER_REFLECT_101,
     )
 
-    # Mengatur variasi pencahayaan terang (+15%) dan redup (-15%)
-    citra_cahaya_terang = np.clip(citra_dasar.astype(np.float32) * 1.15 + 8.0, 0, 255).astype(np.uint8)
-    citra_cahaya_redup = np.clip(citra_dasar.astype(np.float32) * 0.85 - 8.0, 0, 255).astype(np.uint8)
+    # Menerapkan kurva gamma non-linear (gamma=1.22) disertai bayangan pencahayaan samping agar tidak habis dibagi Z-Score
+    skala_01 = np.clip(citra_dasar.astype(np.float32) / 255.0, 0.0, 1.0)
+    kurva_gamma = np.power(skala_01, 1.22)
+    gradien_samping = np.linspace(0.84, 1.14, lebar_citra, dtype=np.float32)[None, :, None]
+    citra_gamma_bayangan = np.clip(kurva_gamma * gradien_samping * 255.0, 0.0, 255.0).astype(np.uint8)
+
+    # Menerapkan degradasi resolusi (96x96 -> 160x160) untuk mencegah shortcut ketajaman downscale vs upscale
+    citra_kecil_96 = cv2.resize(citra_dasar, (96, 96), interpolation=cv2.INTER_AREA)
+    citra_degradasi_resolusi = cv2.resize(
+        citra_kecil_96,
+        (lebar_citra, tinggi_citra),
+        interpolation=cv2.INTER_LINEAR,
+    )
 
     return {
         "asli": citra_dasar,
         "flip_horizontal": citra_flip_horizontal,
         "rotasi_kiri": citra_rotasi_kiri,
         "rotasi_kanan": citra_rotasi_kanan,
-        "cahaya_terang": citra_cahaya_terang,
-        "cahaya_redup": citra_cahaya_redup,
+        "gamma_bayangan": citra_gamma_bayangan,
+        "degradasi_resolusi": citra_degradasi_resolusi,
     }
 
 

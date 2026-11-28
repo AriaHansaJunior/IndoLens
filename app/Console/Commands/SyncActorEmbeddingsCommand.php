@@ -48,26 +48,26 @@ class SyncActorEmbeddingsCommand extends Command
         $actors = Actor::with('images')->orderBy('id')->get();
         if ($actors->isEmpty()) {
             $this->warn('No actors found in database.');
-            try {
-                Http::timeout(5)->post("{$yoloUrl}/prune-orphaned-actors", [
-                    'active_actors' => [],
-                ]);
-            } catch (\Throwable $e) {
-                // Ignore service communication errors on empty database
-            }
             return self::SUCCESS;
         }
 
+        $experimentAllowlist = array_map(
+            fn ($name) => strtolower(trim((string) $name)),
+            config('recognition.experiment_target_actors', [])
+        );
+
         $this->info("Found {$actors->count()} actor(s) in database. Synchronizing reference face images...");
 
-        // Prune orphaned actor references not present in MySQL
-        $activeActorsPayload = $actors->map(function ($actor) {
-            return [
-                'actor_id' => $actor->id,
-                'full_name' => $actor->full_name,
-                'actor_slug' => Str::slug($actor->full_name, '_'),
-            ];
-        })->values()->toArray();
+        // Prune orphaned actor references in Python gallery that are outside the active experiment scope
+        $activeActorsPayload = $actors
+            ->filter(fn ($actor) => in_array(strtolower(trim($actor->full_name)), $experimentAllowlist, true))
+            ->map(function ($actor) {
+                return [
+                    'actor_id' => $actor->id,
+                    'full_name' => $actor->full_name,
+                    'actor_slug' => Str::slug($actor->full_name, '_'),
+                ];
+            })->values()->toArray();
 
         $prunedOrphansCount = 0;
         try {
@@ -88,10 +88,22 @@ class SyncActorEmbeddingsCommand extends Command
 
         $totalImagesSent = 0;
         $totalEmbeddingsGenerated = 0;
+        $experimentActorsCount = 0;
+        $skippedOutsideExperimentCount = 0;
         $force = (bool) $this->option('force');
 
         foreach ($actors as $actor) {
             $this->line("Actor #{$actor->id}: <comment>{$actor->full_name}</comment>");
+            $inExperimentScope = empty($experimentAllowlist)
+                || in_array(strtolower(trim($actor->full_name)), $experimentAllowlist, true);
+
+            if (!$inExperimentScope) {
+                $skippedOutsideExperimentCount++;
+                $this->warn('  - Status AI: Belum termasuk dalam scope model eksperimen aktif (dilewati dari gallery reference).');
+                continue;
+            }
+
+            $experimentActorsCount++;
             $images = $actor->images;
             if ($images->isEmpty()) {
                 $this->line('  - No face images uploaded in CAMP.');
@@ -124,6 +136,11 @@ class SyncActorEmbeddingsCommand extends Command
 
                 if ($response->ok()) {
                     $data = $response->json();
+                    if (($data['status'] ?? '') === 'skipped') {
+                        $skippedOutsideExperimentCount++;
+                        $this->warn('  - Status AI: ' . ($data['message'] ?? 'Belum termasuk model eksperimen aktif.'));
+                        continue;
+                    }
                     $genCount = $data['generated_count'] ?? 0;
                     $totalGen = $data['total_embeddings_for_actor'] ?? 0;
                     $prunedFiles = count($data['pruned_files'] ?? []);
@@ -148,11 +165,13 @@ class SyncActorEmbeddingsCommand extends Command
             $reloadRes = Http::timeout(5)->post("{$yoloUrl}/reload-embeddings");
             if ($reloadRes->ok()) {
                 $reloadStats = $reloadRes->json();
-                $this->info('✓ In-memory reference embeddings fully updated across all actors.');
+                $this->info('✓ In-memory reference embeddings fully updated across all experiment actors.');
                 $this->table(
                     ['Metric', 'Value'],
                     [
                         ['Total Actors in Database', $actors->count()],
+                        ['Actors in Active AI Experiment Scope', $experimentActorsCount],
+                        ['Actors Skipped (Outside Experiment Model)', $skippedOutsideExperimentCount],
                         ['Orphaned Actor Folders Pruned', $prunedOrphansCount],
                         ['Total Face Images Sent', $totalImagesSent],
                         ['Total Embeddings Generated', $totalEmbeddingsGenerated],

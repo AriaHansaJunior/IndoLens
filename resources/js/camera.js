@@ -26,7 +26,8 @@ const CameraCapture = {
     yoloCtx: null,
     diffCanvas: null,
     diffCtx: null,
-    YOLO_SEND_MAX_EDGE: 640,
+    YOLO_SEND_MAX_EDGE: 960,
+    DESKTOP_JPEG_QUALITY: 0.85,
     MOBILE_SEND_MAX_EDGE: 480,
     MOBILE_PIPELINE_FPS: 8,
     MOBILE_JPEG_QUALITY: 0.70,
@@ -602,7 +603,7 @@ const CameraCapture = {
             const actorName = known.actor || known.db_record.full_name || 'Unknown Actor';
             const actorUuid = known.db_record.uuid;
             const distStr = typeof known.distance === 'number' && known.distance < 900
-                ? known.distance.toFixed(3)
+                ? known.distance.toFixed(4)
                 : '-';
 
             html += `
@@ -715,7 +716,7 @@ const CameraCapture = {
                 this.yoloCtx.drawImage(video, 0, 0, yoloW, yoloH);
             }
 
-            const jpegQuality = this.isMobileClient ? this.MOBILE_JPEG_QUALITY : 0.70;
+            const jpegQuality = this.isMobileClient ? this.MOBILE_JPEG_QUALITY : this.DESKTOP_JPEG_QUALITY;
             const blob = await new Promise((resolve) =>
                 this.yoloCanvas.toBlob(resolve, 'image/jpeg', jpegQuality)
             );
@@ -971,6 +972,10 @@ const CameraCapture = {
                 const distStr = face.distance < 900 ? face.distance.toFixed(2) : '-';
                 const actorDisplay = (isUnknown || face.actor === 'Tidak Dikenali') ? 'Unknown' : face.actor;
                 labelText = `${actorDisplay} · ${distStr}`;
+            } else if (face.facenet_status === 'face_too_small') {
+                labelText = 'Unknown (Too Small)';
+            } else if (face.facenet_status === 'skipped_invalid_crop') {
+                labelText = 'Unknown (Edge Crop)';
             } else {
                 const confPercent = Math.round(confidence * 100);
                 labelText = `Face ${confPercent}%`;
@@ -1055,7 +1060,9 @@ const CameraCapture = {
             const isKnown = face.status === 'known';
             const rawActor = face.actor || (face.db_record ? face.db_record.full_name : null);
             const actorName = (isKnown && rawActor && rawActor !== 'Tidak Dikenali') ? rawActor : 'Unknown Person';
-            const distStr = typeof face.distance === 'number' && face.distance < 900 ? face.distance.toFixed(3) : '-';
+            const distStr = typeof face.distance === 'number' && face.distance < 900
+                ? face.distance.toFixed(4)
+                : (face.rejection_reason === 'face_too_small' ? 'Too Small (<48px)' : '-');
             const actorUuid = face.db_record ? face.db_record.uuid : null;
             const charName = face.db_record ? face.db_record.current_character_name : null;
 

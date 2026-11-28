@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Traits\HasUuid;
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -51,6 +52,22 @@ class Actor extends Model
     public function images(): HasMany
     {
         return $this->hasMany(ActorImage::class, 'actor_id');
+    }
+
+    /**
+     * Menghitung otomatis usia dari tanggal lahir apabila kolom age belum diisi.
+     */
+    public function getAgeAttribute($value): ?int
+    {
+        if ($value !== null && $value !== '') {
+            return (int) $value;
+        }
+
+        if (!empty($this->attributes['birth_date'])) {
+            return Carbon::parse($this->attributes['birth_date'])->age;
+        }
+
+        return null;
     }
 
     /**

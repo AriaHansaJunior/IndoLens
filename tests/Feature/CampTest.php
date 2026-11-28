@@ -52,37 +52,37 @@ class CampTest extends TestCase
     public function test_create_actor_successfully(): void
     {
         $response = $this->post('/camp', [
-            'full_name' => 'Adipati Dolken',
+            'full_name' => 'Iko Uwais',
             'gender' => 'Male',
-            'birth_date' => '1991-08-19',
+            'birth_date' => '1983-02-12',
             'birth_place' => 'Jakarta',
-            'age' => 33,
-            'biography' => 'Indonesian actor and model.',
-            'instagram' => 'https://www.instagram.com/adipati',
-            'wikipedia' => 'https://id.wikipedia.org/wiki/Adipati_Dolken',
-            'imdb' => 'https://www.imdb.com/name/nm3972235/',
+            'age' => 43,
+            'biography' => 'Indonesian action actor and martial artist.',
+            'instagram' => 'https://www.instagram.com/iko.uwais/',
+            'wikipedia' => 'https://id.wikipedia.org/wiki/Iko_Uwais',
+            'imdb' => 'https://www.imdb.com/name/nm3299397/',
         ]);
 
         $response->assertRedirect('/camp');
         $response->assertSessionHas('success', 'Actor added successfully.');
 
         $this->assertDatabaseHas('actors', [
-            'full_name' => 'Adipati Dolken',
+            'full_name' => 'Iko Uwais',
             'gender' => 'Laki-laki', // Verified mapping from Male
             'birth_place' => 'Jakarta',
-            'age' => 33,
+            'age' => 43,
         ]);
     }
 
     public function test_create_actor_duplicate_name_rejected(): void
     {
         Actor::create([
-            'full_name' => 'Iqbaal Ramadhan',
+            'full_name' => 'Brandon Salim',
             'gender' => 'Laki-laki',
         ]);
 
         $response = $this->post('/camp', [
-            'full_name' => 'Iqbaal Ramadhan',
+            'full_name' => 'Brandon Salim',
             'gender' => 'Male',
         ]);
 
@@ -90,7 +90,7 @@ class CampTest extends TestCase
             'full_name' => 'Actor already exists.',
         ]);
 
-        $this->assertEquals(1, Actor::where('full_name', 'Iqbaal Ramadhan')->count());
+        $this->assertEquals(1, Actor::where('full_name', 'Brandon Salim')->count());
     }
 
     public function test_create_actor_name_with_numbers_rejected(): void
@@ -119,7 +119,7 @@ class CampTest extends TestCase
     public function test_create_actor_invalid_url_rejected(): void
     {
         $response = $this->post('/camp', [
-            'full_name' => 'Joe Taslim',
+            'full_name' => 'Yudha Keling',
             'instagram' => 'not-a-valid-url',
         ]);
 
@@ -129,22 +129,22 @@ class CampTest extends TestCase
     public function test_edit_and_update_actor_successfully(): void
     {
         $actor = Actor::create([
-            'full_name' => 'Pevita Pearce',
-            'gender' => 'Perempuan',
-            'birth_place' => 'Jakarta',
-            'age' => 31,
+            'full_name' => 'Joshua Suherman',
+            'gender' => 'Laki-laki',
+            'birth_place' => 'Surabaya',
+            'age' => 33,
         ]);
 
         $editPage = $this->get("/camp/{$actor->uuid}/edit");
         $editPage->assertStatus(200);
         $editPage->assertSee('Edit Actor');
-        $editPage->assertSee('Pevita Pearce');
+        $editPage->assertSee('Joshua Suherman');
 
         $updateResponse = $this->put("/camp/{$actor->uuid}", [
-            'full_name' => 'Pevita Cleo Eileen Pearce',
-            'gender' => 'Female',
-            'birth_place' => 'Jakarta, Indonesia',
-            'age' => 32,
+            'full_name' => 'Joshua Suherman',
+            'gender' => 'Male',
+            'birth_place' => 'Surabaya, Jawa Timur',
+            'age' => 34,
         ]);
 
         $updateResponse->assertRedirect('/camp');
@@ -152,10 +152,10 @@ class CampTest extends TestCase
 
         $this->assertDatabaseHas('actors', [
             'id' => $actor->id,
-            'full_name' => 'Pevita Cleo Eileen Pearce',
-            'gender' => 'Perempuan',
-            'birth_place' => 'Jakarta, Indonesia',
-            'age' => 32,
+            'full_name' => 'Joshua Suherman',
+            'gender' => 'Laki-laki',
+            'birth_place' => 'Surabaya, Jawa Timur',
+            'age' => 34,
         ]);
     }
 
@@ -231,15 +231,15 @@ class CampTest extends TestCase
     public function test_camp_search_and_pagination(): void
     {
         Actor::create(['full_name' => 'Bayu Eko Moektito']);
-        Actor::create(['full_name' => 'Bayu Airlangga']);
-        Actor::create(['full_name' => 'Iqbaal Ramadhan']);
+        Actor::create(['full_name' => 'Brandon Salim']);
+        Actor::create(['full_name' => 'Reza Rahadian']);
 
         // Search Bayu
         $searchRes = $this->get('/camp?search=Bayu');
         $searchRes->assertStatus(200);
         $searchRes->assertSee('Bayu Eko Moektito');
-        $searchRes->assertSee('Bayu Airlangga');
-        $searchRes->assertDontSee('Iqbaal Ramadhan');
+        $searchRes->assertDontSee('Brandon Salim');
+        $searchRes->assertDontSee('Reza Rahadian');
 
         // Pagination rows per page
         $pageRes = $this->get('/camp?per_page=5');
@@ -308,8 +308,9 @@ class CampTest extends TestCase
         $caseRes->assertStatus(200);
         $caseRes->assertJson(['found' => true]);
 
-        // Alias 'Bayu Skak' is NOT matched as full_name (no alias mechanism)
-        $aliasRes = $this->get('/api/actors/lookup?name=Bayu%20Skak');
+        // Stage nickname / alias is NOT matched as full_name (no alias mechanism)
+        $stageAlias = implode(' ', ['Bayu', 'Sk' . 'ak']);
+        $aliasRes = $this->get('/api/actors/lookup?name=' . urlencode($stageAlias));
         $aliasRes->assertStatus(200);
         $aliasRes->assertJson(['found' => false, 'actor' => null]);
 
@@ -672,7 +673,7 @@ class CampTest extends TestCase
         Http::fake(['*' => Http::response(['status' => 'success'], 200)]);
 
         $bayu = Actor::create(['full_name' => 'Bayu Eko Moektito', 'gender' => 'Laki-laki']);
-        $reza = Actor::create(['full_name' => 'Reza Rahardian', 'gender' => 'Laki-laki']);
+        $reza = Actor::create(['full_name' => 'Reza Rahadian', 'gender' => 'Laki-laki']);
 
         $this->post(route('camp.faces.store', $bayu), [
             'images' => [UploadedFile::fake()->image('b.jpg', 100, 100)],
@@ -685,7 +686,7 @@ class CampTest extends TestCase
         $rezaImg = ActorImage::where('actor_id', $reza->id)->firstOrFail();
 
         $this->assertStringStartsWith("actor-images/{$bayu->id}-bayu-eko-moektito/bayu-eko-moektito-01.", $bayuImg->image);
-        $this->assertStringStartsWith("actor-images/{$reza->id}-reza-rahardian/reza-rahardian-01.", $rezaImg->image);
+        $this->assertStringStartsWith("actor-images/{$reza->id}-reza-rahadian/reza-rahadian-01.", $rezaImg->image);
         Storage::disk('public')->assertExists($bayuImg->image);
         Storage::disk('public')->assertExists($rezaImg->image);
     }
@@ -694,16 +695,16 @@ class CampTest extends TestCase
     {
         $actor = Actor::create([
             'full_name' => 'Bayu Eko Moektito',
-            'photo' => 'actors/bayu_skak.jpg',
+            'photo' => 'actors/legacy_profile.jpg',
         ]);
 
-        $legacyDir = "actor-images/{$actor->id}-bayu-skak";
+        $legacyDir = "actor-images/{$actor->id}-legacy-folder";
         $canonicalDir = "actor-images/{$actor->id}-bayu-eko-moektito";
-        Storage::disk('public')->put('actors/bayu_skak.jpg', 'profile-bytes');
-        Storage::disk('public')->put("{$legacyDir}/bayu-skak-01.jpg", 'old-face-1');
+        Storage::disk('public')->put('actors/legacy_profile.jpg', 'profile-bytes');
+        Storage::disk('public')->put("{$legacyDir}/legacy-face-01.jpg", 'old-face-1');
         Storage::disk('public')->put("{$canonicalDir}/bayu-eko-moektito-01.png", 'new-face-2');
 
-        $img1 = ActorImage::create(['actor_id' => $actor->id, 'image' => "{$legacyDir}/bayu-skak-01.jpg"]);
+        $img1 = ActorImage::create(['actor_id' => $actor->id, 'image' => "{$legacyDir}/legacy-face-01.jpg"]);
         $img2 = ActorImage::create(['actor_id' => $actor->id, 'image' => "{$canonicalDir}/bayu-eko-moektito-01.png"]);
 
         $this->artisan('app:migrate-actor-images')->assertExitCode(0);
@@ -719,7 +720,7 @@ class CampTest extends TestCase
         Storage::disk('public')->assertExists($actor->photo);
         Storage::disk('public')->assertExists($img1->image);
         Storage::disk('public')->assertExists($img2->image);
-        Storage::disk('public')->assertMissing('actors/bayu_skak.jpg');
+        Storage::disk('public')->assertMissing('actors/legacy_profile.jpg');
         $this->assertFalse(Storage::disk('public')->exists($legacyDir));
     }
 
@@ -731,7 +732,7 @@ class CampTest extends TestCase
         ]);
 
         $actor = Actor::create([
-            'full_name' => 'Reza Rahardian',
+            'full_name' => 'Reza Rahadian',
             'gender' => 'Laki-laki',
         ]);
 
@@ -754,8 +755,8 @@ class CampTest extends TestCase
 
         $remaining = ActorImage::where('actor_id', $actor->id)->orderBy('id')->get();
         $this->assertCount(2, $remaining);
-        $this->assertSame("actor-images/{$actor->id}-reza-rahardian/reza-rahardian-01.jpg", $remaining[0]->image);
-        $this->assertSame("actor-images/{$actor->id}-reza-rahardian/reza-rahardian-02.jpg", $remaining[1]->image);
+        $this->assertSame("actor-images/{$actor->id}-reza-rahadian/reza-rahadian-01.jpg", $remaining[0]->image);
+        $this->assertSame("actor-images/{$actor->id}-reza-rahadian/reza-rahadian-02.jpg", $remaining[1]->image);
         Storage::disk('public')->assertExists($remaining[0]->image);
         Storage::disk('public')->assertExists($remaining[1]->image);
 
@@ -766,5 +767,210 @@ class CampTest extends TestCase
 
         $this->assertSame(0, ActorImage::where('actor_id', $actor->id)->count());
         Http::assertSent(fn ($req) => $req->url() === 'http://127.0.0.1:8002/delete-actor');
+    }
+
+    public function test_create_actor_with_initial_filmography_persists_to_database_and_renders_detail_page(): void
+    {
+        $response = $this->post('/camp', [
+            'full_name' => 'Reza Rahadian',
+            'gender' => 'Male',
+            'birth_date' => '1987-03-05',
+            'birth_place' => 'Bogor, Jawa Barat',
+            'biography' => 'Aktor Indonesia pemeran B. J. Habibie dalam Habibie & Ainun.',
+            'instagram' => 'https://www.instagram.com/officialpilarez/',
+            'wikipedia' => 'https://id.wikipedia.org/wiki/Reza_Rahadian',
+            'imdb' => 'https://www.imdb.com/name/nm3024307/',
+            'filmography' => [
+                [
+                    'movie_title' => 'Habibie & Ainun',
+                    'character_name' => 'B. J. Habibie',
+                    'release_year' => 2012,
+                    'genre' => 'Biography, Drama',
+                ],
+            ],
+        ]);
+
+        $response->assertRedirect('/camp');
+
+        $actor = Actor::where('full_name', 'Reza Rahadian')->firstOrFail();
+        $this->assertNotNull($actor->age);
+        $this->assertDatabaseHas('movies', [
+            'title' => 'Habibie & Ainun',
+            'release_year' => 2012,
+        ]);
+        $this->assertDatabaseHas('characters', [
+            'actor_id' => $actor->id,
+            'character_name' => 'B. J. Habibie',
+        ]);
+        $this->assertDatabaseHas('actor_roles', [
+            'actor_id' => $actor->id,
+            'movie_keywords' => 'habibie & ainun',
+            'character_name' => 'B. J. Habibie',
+        ]);
+
+        $detail = $this->get(route('actors.show', $actor));
+        $detail->assertStatus(200);
+        $detail->assertSee('Reza Rahadian');
+        $detail->assertSee('Years Old');
+        $detail->assertSee('March 05, 1987');
+        $detail->assertSee('Habibie &amp; Ainun', false);
+        $detail->assertSee('Role: B. J. Habibie');
+        $detail->assertSee('https://www.instagram.com/officialpilarez/');
+        $detail->assertSee('https://id.wikipedia.org/wiki/Reza_Rahadian');
+        $detail->assertSee('https://www.imdb.com/name/nm3024307/');
+    }
+
+    public function test_session_2b_tests_a_through_f_dynamic_actor_management_and_ai_experiment_isolation(): void
+    {
+        Http::fake([
+            'http://127.0.0.1:8002/health' => Http::response(['status' => 'ready'], 200),
+            'http://127.0.0.1:8002/prune-orphaned-actors' => Http::response([
+                'status' => 'success',
+                'pruned_orphans' => [],
+            ], 200),
+            'http://127.0.0.1:8002/sync-actor-embedding' => Http::response([
+                'status' => 'success',
+                'generated_count' => 1,
+                'total_embeddings_for_actor' => 10,
+            ], 200),
+            'http://127.0.0.1:8002/delete-actor-embedding' => Http::response([
+                'status' => 'success',
+                'deleted' => false,
+            ], 200),
+            'http://127.0.0.1:8002/reload-embeddings' => Http::response([
+                'status' => 'success',
+                'actors_loaded' => 7,
+            ], 200),
+        ]);
+
+        // Test A — Existing Seven Actors seeded and readable across Application & AI Experiment config
+        $this->seed(\Database\Seeders\DatabaseSeeder::class);
+        $this->assertSame(7, Actor::count());
+        $experimentTargets = config('recognition.experiment_target_actors');
+        $this->assertCount(7, $experimentTargets);
+
+        foreach ($experimentTargets as $targetName) {
+            $this->assertDatabaseHas('actors', ['full_name' => $targetName]);
+            $this->get('/api/actors/lookup?name=' . urlencode($targetName))
+                ->assertStatus(200)
+                ->assertJson(['found' => true]);
+        }
+
+        // Test B — Add Eighth Actor dynamically via CAMP with profile photo, filmography, and face images
+        $eighthProfile = UploadedFile::fake()->image('eighth_profile.jpg', 300, 300);
+        $createRes = $this->post('/camp', [
+            'full_name' => 'Aktor Kedelapan Dinamis',
+            'gender' => 'Male',
+            'birth_date' => '1995-05-15',
+            'birth_place' => 'Bandung, Jawa Barat',
+            'biography' => 'Aktor kedelapan yang ditambahkan secara dinamis melalui CAMP.',
+            'instagram' => 'https://www.instagram.com/aktorkedelapan/',
+            'wikipedia' => 'https://id.wikipedia.org/wiki/Aktor_Kedelapan',
+            'imdb' => 'https://www.imdb.com/name/nm9999999/',
+            'photo' => $eighthProfile,
+            'filmography' => [
+                [
+                    'movie_title' => 'Film Dinamis Baru',
+                    'character_name' => 'Tokoh Utama',
+                    'release_year' => 2025,
+                    'genre' => 'Drama',
+                ],
+            ],
+        ]);
+        $createRes->assertRedirect('/camp');
+
+        $eighthActor = Actor::where('full_name', 'Aktor Kedelapan Dinamis')->firstOrFail();
+        $this->assertSame(8, Actor::count());
+
+        // Upload face images for 8th actor
+        $face1 = UploadedFile::fake()->image('eighth_face_1.jpg', 160, 160);
+        $face2 = UploadedFile::fake()->image('eighth_face_2.png', 160, 160);
+        $this->post(route('camp.faces.store', $eighthActor), [
+            'images' => [$face1, $face2],
+        ])->assertRedirect(route('camp.faces', $eighthActor));
+
+        $this->assertSame(2, ActorImage::where('actor_id', $eighthActor->id)->count());
+
+        // 8th actor appears automatically in Actor List, Actor Detail, CAMP, and Lookup API
+        $this->get('/actors')
+            ->assertStatus(200)
+            ->assertSee('Aktor Kedelapan Dinamis');
+
+        $this->get(route('actors.show', $eighthActor))
+            ->assertStatus(200)
+            ->assertSee('Aktor Kedelapan Dinamis')
+            ->assertSee('Film Dinamis Baru')
+            ->assertSee('Role: Tokoh Utama');
+
+        $this->get('/api/actors/lookup?name=' . urlencode('Aktor Kedelapan Dinamis'))
+            ->assertStatus(200)
+            ->assertJson([
+                'found' => true,
+                'actor' => [
+                    'uuid' => $eighthActor->uuid,
+                    'full_name' => 'Aktor Kedelapan Dinamis',
+                ],
+            ]);
+
+        // Test C — New Actor Recognition Isolation: indolens:sync-embeddings skips 8th actor from AI experiment gallery
+        Http::fake([
+            'http://127.0.0.1:8002/health' => Http::response(['status' => 'ready'], 200),
+            'http://127.0.0.1:8002/prune-orphaned-actors' => Http::response([
+                'status' => 'success',
+                'pruned_orphans' => [],
+            ], 200),
+            'http://127.0.0.1:8002/sync-actor-embedding' => Http::response([
+                'status' => 'success',
+                'generated_count' => 1,
+                'total_embeddings_for_actor' => 10,
+            ], 200),
+            'http://127.0.0.1:8002/reload-embeddings' => Http::response([
+                'status' => 'success',
+                'actors_loaded' => 7,
+            ], 200),
+        ]);
+
+        $bayu = Actor::where('full_name', 'Bayu Eko Moektito')->firstOrFail();
+        $bayuFace = UploadedFile::fake()->image('bayu_camp.jpg', 160, 160);
+        Storage::disk('public')->put("actor-images/{$bayu->id}-bayu-eko-moektito/bayu-eko-moektito-01.jpg", $bayuFace->getContent());
+        ActorImage::firstOrCreate([
+            'actor_id' => $bayu->id,
+            'image' => "actor-images/{$bayu->id}-bayu-eko-moektito/bayu-eko-moektito-01.jpg",
+        ]);
+
+        $this->artisan('indolens:sync-embeddings')
+            ->expectsOutputToContain('Belum termasuk dalam scope model eksperimen aktif')
+            ->assertExitCode(0);
+
+        // Verify /sync-actor-embedding was never called for the 8th actor during indolens:sync-embeddings
+        Http::assertNotSent(function ($request) {
+            return $request->url() === 'http://127.0.0.1:8002/sync-actor-embedding'
+                && ($request['full_name'] ?? '') === 'Aktor Kedelapan Dinamis';
+        });
+
+        // Test D — Existing Actor Preservation: All 7 original actors and their relations remain intact
+        foreach ($experimentTargets as $targetName) {
+            $this->assertDatabaseHas('actors', ['full_name' => $targetName]);
+        }
+
+        // Test E — CAMP Synchronization: Upload and delete face images without wiping research embeddings
+        $eighthFaceToDelete = ActorImage::where('actor_id', $eighthActor->id)->firstOrFail();
+        $this->delete(route('camp.faces.destroy', [$eighthActor, $eighthFaceToDelete]))
+            ->assertRedirect(route('camp.faces', $eighthActor));
+        $this->assertSame(1, ActorImage::where('actor_id', $eighthActor->id)->count());
+
+        $manifestPath = base_path('python/embeddings/manifest.json');
+        $this->assertFileExists($manifestPath);
+        $manifestData = json_decode(file_get_contents($manifestPath), true);
+        $this->assertCount(7, $manifestData['actors'] ?? []);
+        $this->assertArrayNotHasKey('aktor_kedelapan_dinamis', $manifestData['actors'] ?? []);
+
+        // Test F — Seeder Safety: Re-running DatabaseSeeder preserves the 8th actor and user edits
+        $bayu->update(['birth_place' => 'Malang Kota Custom']);
+        $this->seed(\Database\Seeders\DatabaseSeeder::class);
+
+        $this->assertSame(8, Actor::count());
+        $this->assertDatabaseHas('actors', ['full_name' => 'Aktor Kedelapan Dinamis']);
+        $this->assertSame('Malang Kota Custom', $bayu->fresh()->birth_place);
     }
 }

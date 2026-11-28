@@ -234,6 +234,35 @@
                     <span class="field-error-msg">{{ $message }}</span>
                 @enderror
             </div>
+
+            <!-- Recorded Filmography Summary & Shortcut -->
+            <div class="form-group full-width">
+                <div class="filmography-builder-header">
+                    <label class="form-label">
+                        Filmography &amp; Roles
+                        <span class="label-hint">({{ $actor->characters->count() }} recorded)</span>
+                    </label>
+                    <div class="filmography-shortcut-actions">
+                        <a href="{{ route('camp.faces', $actor) }}" class="btn-action btn-face">Manage Faces</a>
+                        <a href="{{ route('camp.roles', $actor) }}" class="btn-action btn-roles">Manage Filmography &amp; Roles</a>
+                    </div>
+                </div>
+                @if($actor->characters->count() > 0)
+                    <div class="edit-filmography-chips">
+                        @foreach($actor->characters as $char)
+                            <span class="filmography-chip">
+                                <strong>{{ $char->movie->title ?? 'Unknown Film' }}</strong>
+                                @if($char->movie && $char->movie->release_year)
+                                    ({{ $char->movie->release_year }})
+                                @endif
+                                &middot; Role: {{ $char->character_name }}
+                            </span>
+                        @endforeach
+                    </div>
+                @else
+                    <span class="label-hint">No movie roles recorded yet. Click "Manage Filmography &amp; Roles" to add roles to MySQL.</span>
+                @endif
+            </div>
         </div>
 
         <div class="form-actions">

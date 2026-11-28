@@ -2,12 +2,6 @@ import cv2
 import numpy as np
 from recognition.text_renderer import draw_text, draw_background, measure_text
 
-# Actor to Character Mapping
-CHARACTER_MAPPING = {
-    "Bayu Skak": "Bayu",
-    "bayu_skak": "Bayu"
-}
-
 # Bounding Box Color: Green for both known and unknown as per IndoLens design
 GREEN_COLOR = (0, 255, 0)
 WHITE_COLOR = (255, 255, 255)
@@ -112,7 +106,7 @@ def draw_known(img, bbox, actor_name, character_name=None):
     draw_bounding_box(img, bbox, color=GREEN_COLOR, thickness=2)
 
     if not character_name:
-        character_name = CHARACTER_MAPPING.get(actor_name, actor_name)
+        character_name = actor_name
 
     w1, h1, b1 = measure_text(character_name, font_scale=0.6, thickness=2)
     w2, h2, b2 = measure_text(actor_name, font_scale=0.5, thickness=1)

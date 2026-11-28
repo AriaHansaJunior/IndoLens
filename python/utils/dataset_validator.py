@@ -1,6 +1,12 @@
 import os
 from pathlib import Path
-from config.dataset import DATASET_PATH, SUPPORTED_EXTENSION, MINIMUM_IMAGES
+from config.dataset import (
+    DATASET_PATH,
+    SUPPORTED_EXTENSION,
+    MINIMUM_IMAGES,
+    PETA_SLUG_AKTOR_TARGET_RESMI,
+    normalisasi_slug_identitas_aktor,
+)
 
 def count_images(actor_folder_path):
     """Count number of valid image files in actor folder."""
@@ -19,6 +25,8 @@ def validate_images(actor_folder_path):
     errors = []
     
     for file_path in folder.iterdir():
+        if file_path.name == ".gitkeep":
+            continue
         if file_path.is_dir():
             errors.append(f"Subfolder '{file_path.name}' found inside actor folder.")
         elif file_path.suffix.lstrip('.').lower() not in SUPPORTED_EXTENSION:
@@ -27,12 +35,15 @@ def validate_images(actor_folder_path):
     return len(errors) == 0, errors
 
 def validate_actor_folder(actor_folder_path):
-    """Validate single actor folder against dataset rules."""
+    """Validate single actor folder against dataset rules and 7-actor allowlist."""
     folder = Path(actor_folder_path)
     if not folder.exists():
         return False, ["Folder does not exist."]
     if not folder.is_dir():
         return False, ["Path is not a directory."]
+    slug_bersih = normalisasi_slug_identitas_aktor(folder.name)
+    if slug_bersih not in PETA_SLUG_AKTOR_TARGET_RESMI:
+        return False, [f"Actor folder '{folder.name}' is not in the active 7-actor target allowlist."]
         
     img_count = count_images(folder)
     if img_count < MINIMUM_IMAGES:
