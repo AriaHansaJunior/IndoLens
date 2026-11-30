@@ -32,6 +32,7 @@ from facenet.arsitektur_facenet_manual import (
 )
 from facenet.embedding_generator import (
     ekstrak_vektor_embedding_wajah,
+    ekstrak_batch_embedding_wajah_tahan_tolehan,
     ekstrak_embedding_wajah_tahan_tolehan,
     simpan_vektor_embedding_ke_npy,
 )
@@ -40,6 +41,7 @@ from recognition.embedding_matcher import (
     muat_semua_database_embedding_aktor,
     hitung_jarak_gabungan_per_aktor,
     cari_kecocokan_aktor_terdekat,
+    evaluasi_keputusan_kandidat_aktor,
 )
 from evaluation.confusion_matrix import bangun_matriks_konfusi
 from evaluation.metrics import hitung_seluruh_metrik_evaluasi
@@ -172,6 +174,24 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertEqual(vektor_tunggal.shape, (512,))
         self.assertAlmostEqual(float(np.linalg.norm(vektor_tunggal)), 1.0, places=4)
 
+        citra_uji_kedua = np.random.randint(0, 255, (160, 160, 3), dtype=np.uint8)
+        vektor_tahan_tolehan_pertama = ekstrak_embedding_wajah_tahan_tolehan(
+            citra_uji,
+            model_facenet_aktif=jaringan,
+        )
+        vektor_tahan_tolehan_kedua = ekstrak_embedding_wajah_tahan_tolehan(
+            citra_uji_kedua,
+            model_facenet_aktif=jaringan,
+        )
+        daftar_embedding_batch = ekstrak_batch_embedding_wajah_tahan_tolehan(
+            [citra_uji, citra_uji_kedua],
+            model_facenet_aktif=jaringan,
+        )
+        self.assertEqual(len(daftar_embedding_batch), 2)
+        self.assertTrue(np.allclose(daftar_embedding_batch[0], vektor_tahan_tolehan_pertama, atol=1e-5))
+        self.assertTrue(np.allclose(daftar_embedding_batch[1], vektor_tahan_tolehan_kedua, atol=1e-5))
+        self.assertAlmostEqual(float(np.linalg.norm(daftar_embedding_batch[0])), 1.0, places=4)
+
         # Memastikan Sesi 4: tidak ada np.pad/slice diam-diam ketika dimensi keluaran model berbeda
         import facenet.embedding_generator as modul_emb_gen
         from facenet.embedding_generator import (
@@ -293,6 +313,36 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertAlmostEqual(hasil_ambigu["distance"], 0.0, places=4)
         self.assertIsNotNone(hasil_ambigu["second_score"])
         self.assertLess(hasil_ambigu["margin_diff"], 0.04)
+
+        hasil_unknown_lebih_dekat = evaluasi_keputusan_kandidat_aktor(
+            daftar_peringkat_aktor=[
+                {
+                    "slug": "bayu_eko_moektito",
+                    "full_name": "Bayu Eko Moektito",
+                    "match_score": 0.32,
+                }
+            ],
+            batas_ambang_jarak=0.85,
+            jarak_unknown_terdekat=0.30,
+            selisih_margin_unknown=0.05,
+        )
+        self.assertEqual(hasil_unknown_lebih_dekat["status"], "unknown")
+        self.assertEqual(hasil_unknown_lebih_dekat["rejection_reason"], "unknown_closer")
+        self.assertAlmostEqual(hasil_unknown_lebih_dekat["unknown_distance"], 0.30, places=4)
+
+        hasil_known_lebih_dekat = evaluasi_keputusan_kandidat_aktor(
+            daftar_peringkat_aktor=[
+                {
+                    "slug": "bayu_eko_moektito",
+                    "full_name": "Bayu Eko Moektito",
+                    "match_score": 0.32,
+                }
+            ],
+            batas_ambang_jarak=0.85,
+            jarak_unknown_terdekat=0.55,
+            selisih_margin_unknown=0.05,
+        )
+        self.assertEqual(hasil_known_lebih_dekat["status"], "known")
 
         # Memastikan evaluasi biner dasar (tanpa salah tebak antar-aktor)
         label_asli = ["Bayu Eko Moektito", "Bayu Eko Moektito", "Tidak Dikenali", "Tidak Dikenali"]
@@ -451,6 +501,23 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         )
         self.assertEqual(len(daftar_id_batch), len(set(daftar_id_batch)))
         self.assertEqual(tuple(batch_t.shape), (6, 3, 160, 160))
+
+        # Memastikan AntreanShuffleBatchPK memprioritaskan 50% sampel negatif satu-domain agar tidak tenggelam oleh thumbnail umum
+        rand_campuran = {f"satu_dom_{i}": [str(self.folder_sementara / "rand_1.npy")] for i in range(1, 5)}
+        for i in range(1, 21):
+            rand_campuran[f"umum_{i}"] = [str(self.folder_sementara / "rand_1.npy")]
+        kunci_prio_uji = {f"satu_dom_{i}" for i in range(1, 5)}
+        antrean_strat = modul_t2.AntreanShuffleBatchPK(
+            peta_tr,
+            rand_campuran,
+            kunci_random_prioritas=kunci_prio_uji,
+            rasio_random_prioritas=0.50,
+        )
+        hasil_m_strat = antrean_strat.ambil_m_kunci_unik_random(jumlah_m=8, generator_acak=random.Random(11))
+        self.assertEqual(len(hasil_m_strat), 8)
+        self.assertEqual(len(hasil_m_strat), len(set(hasil_m_strat)))
+        jumlah_prio_terambil = sum(1 for k in hasil_m_strat if k in kunci_prio_uji)
+        self.assertEqual(jumlah_prio_terambil, 4)
 
         # Memastikan tambang_triplet_online_dua_jalur memisahkan negatif antar-aktor dan negatif random serta dapat di-backward
         batch_vektor = torch.nn.functional.normalize(torch.randn(10, 512, requires_grad=True), p=2, dim=1)
@@ -779,7 +846,11 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
             patch.object(yolo_service, "MODEL_FACENET_AKTIF", jaringan_uji),
             patch.object(yolo_service, "KAMUS_EMBEDDING_AKTOR_AKTIF", kamus_gallery_uji),
             patch.object(yolo_service, "prediksi_wajah_pada_frame", return_value=deteksi_palsu),
-            patch.object(yolo_service, "ekstrak_embedding_wajah_tahan_tolehan", return_value=vektor_dummy.copy()),
+            patch.object(
+                yolo_service,
+                "ekstrak_batch_embedding_wajah_tahan_tolehan",
+                return_value=[vektor_dummy.copy()],
+            ),
         ):
             respons_detect = asyncio.run(
                 yolo_service.deteksi_dan_kenali_wajah_endpoint(DummyFrameRequest(bytes_jpg))
@@ -814,15 +885,17 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertAlmostEqual(wajah_valid["second_score"], 2.0, places=4)
         self.assertAlmostEqual(wajah_valid["margin_diff"], 2.0, places=4)
 
-        # Memastikan konfigurasi resolusi desktop (960 px, JPEG 0.85) dan mobile (480 px, JPEG 0.70) di resources/js/camera.js
+        # Memastikan konfigurasi resolusi desktop 720 px untuk latensi real-time dan mobile 480 px di resources/js/camera.js
         path_camera_js = FOLDER_ROOT / "resources" / "js" / "camera.js"
         teks_camera_js = path_camera_js.read_text(encoding="utf-8")
-        self.assertIn("YOLO_SEND_MAX_EDGE: 960", teks_camera_js)
+        self.assertIn("pipelineTargetFps: 20", teks_camera_js)
+        self.assertIn("YOLO_SEND_MAX_EDGE: 720", teks_camera_js)
         self.assertIn("DESKTOP_JPEG_QUALITY: 0.85", teks_camera_js)
         self.assertIn("MOBILE_SEND_MAX_EDGE: 480", teks_camera_js)
         self.assertIn("MOBILE_JPEG_QUALITY: 0.70", teks_camera_js)
         self.assertIn("face.facenet_status === 'face_too_small'", teks_camera_js)
         self.assertIn("face.facenet_status === 'skipped_invalid_crop'", teks_camera_js)
+        self.assertIn("this.resolveKnownActors(this.latestDetections).then", teks_camera_js)
 
 
 if __name__ == "__main__":

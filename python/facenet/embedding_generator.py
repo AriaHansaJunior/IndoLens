@@ -233,39 +233,79 @@ def ekstrak_embedding_wajah_tahan_tolehan(
     dalam satu batch GPU berukuran 2 agar hasil ekstraksi invarian terhadap orientasi cermin horizontal
     dan konsisten 100% antara database referensi (.npy), evaluasi validasi, serta kamera real-time.
     """
+    daftar_vektor = ekstrak_batch_embedding_wajah_tahan_tolehan(
+        [input_citra_wajah],
+        model_facenet_aktif=model_facenet_aktif,
+        sudah_ternormalisasi=sudah_ternormalisasi,
+    )
+    if not daftar_vektor:
+        raise ValueError("Tidak ada citra wajah yang dapat diekstrak menjadi embedding.")
+    return daftar_vektor[0]
+
+
+def ekstrak_batch_embedding_wajah_tahan_tolehan(
+    daftar_input_citra_wajah: list,
+    model_facenet_aktif: JaringanFaceNet | None = None,
+    sudah_ternormalisasi: bool = False,
+) -> list[np.ndarray]:
+    """
+    Mengekstrak embedding gabungan asli dan cermin untuk seluruh wajah valid dalam satu batch GPU.
+    Setiap wajah membentuk dua tensor 160x160, lalu hasil pasangan dinormalisasi L2 agar identik
+    dengan kontrak ekstrak_embedding_wajah_tahan_tolehan() untuk gallery, evaluasi, dan runtime kamera.
+    """
+    if not daftar_input_citra_wajah:
+        return []
+
     model_aktif = model_facenet_aktif or muat_model_hasil_training_facenet()
     perangkat_aktif = next(model_aktif.parameters()).device
     dimensi_target = int(getattr(model_aktif, "dimensi_embedding", DIMENSI_EMBEDDING_FACENET))
+    daftar_array_asli: list[np.ndarray] = []
 
-    if sudah_ternormalisasi and isinstance(input_citra_wajah, np.ndarray):
-        array_asli = input_citra_wajah.astype(np.float32)
-    else:
-        if isinstance(input_citra_wajah, (str, Path)):
-            citra_bgr = baca_file_gambar_ke_array(input_citra_wajah)
-            citra_rgb = ubah_format_bgr_ke_rgb(citra_bgr)
+    for input_citra_wajah in daftar_input_citra_wajah:
+        if sudah_ternormalisasi and isinstance(input_citra_wajah, np.ndarray):
+            array_asli = input_citra_wajah.astype(np.float32)
         else:
-            citra_rgb = ubah_format_bgr_ke_rgb(input_citra_wajah)
+            if isinstance(input_citra_wajah, (str, Path)):
+                citra_bgr = baca_file_gambar_ke_array(input_citra_wajah)
+                citra_rgb = ubah_format_bgr_ke_rgb(citra_bgr)
+            else:
+                citra_rgb = ubah_format_bgr_ke_rgb(input_citra_wajah)
 
-        citra_160x160 = ubah_ukuran_piksel_wajah(
-            citra_rgb,
-            ukuran_target=UKURAN_RESOLUSI_WAJAH_FACENET,
+            citra_160x160 = ubah_ukuran_piksel_wajah(
+                citra_rgb,
+                ukuran_target=UKURAN_RESOLUSI_WAJAH_FACENET,
+            )
+            array_asli = normalisasi_piksel_standar(citra_160x160)
+
+        if array_asli.ndim != 3 or array_asli.shape[2] != 3:
+            raise ValueError("Citra wajah harus memiliki tiga kanal RGB sebelum ekstraksi embedding.")
+        daftar_array_asli.append(np.ascontiguousarray(array_asli, dtype=np.float32))
+
+    daftar_tensor_pasangan: list[torch.Tensor] = []
+    for array_asli in daftar_array_asli:
+        array_cermin = np.ascontiguousarray(array_asli[:, ::-1, :])
+        daftar_tensor_pasangan.extend(
+            [
+                ubah_array_ke_tensor_chw(array_asli),
+                ubah_array_ke_tensor_chw(array_cermin),
+            ]
         )
-        array_asli = normalisasi_piksel_standar(citra_160x160)
 
-    # Membalik array yang sudah dinormalisasi pada sumbu horizontal agar CLAHE cukup dijalankan satu kali
-    array_cermin = np.ascontiguousarray(array_asli[:, ::-1, :]) if array_asli.ndim == 3 else array_asli
-
-    tensor_asli = ubah_array_ke_tensor_chw(array_asli)
-    tensor_cermin = ubah_array_ke_tensor_chw(array_cermin)
-    tensor_batch = torch.cat([tensor_asli, tensor_cermin], dim=0).to(perangkat_aktif)
-
-    with torch.no_grad():
+    tensor_batch = torch.cat(daftar_tensor_pasangan, dim=0).to(perangkat_aktif)
+    with torch.inference_mode():
         keluaran_batch = model_aktif(tensor_batch).detach().cpu().numpy()
 
-    vektor_asli = validasi_vektor_keluaran_model(keluaran_batch[0], dimensi_target)
-    vektor_cermin = validasi_vektor_keluaran_model(keluaran_batch[1], dimensi_target)
-    vektor_gabungan = vektor_asli + vektor_cermin
-    return validasi_vektor_keluaran_model(vektor_gabungan, dimensi_target)
+    daftar_vektor_embedding: list[np.ndarray] = []
+    for indeks_wajah in range(len(daftar_array_asli)):
+        indeks_asli = indeks_wajah * 2
+        vektor_asli = validasi_vektor_keluaran_model(keluaran_batch[indeks_asli], dimensi_target)
+        vektor_cermin = validasi_vektor_keluaran_model(keluaran_batch[indeks_asli + 1], dimensi_target)
+        vektor_gabungan = vektor_asli + vektor_cermin
+        daftar_vektor_embedding.append(
+            validasi_vektor_keluaran_model(vektor_gabungan, dimensi_target)
+        )
+
+    return daftar_vektor_embedding
 
 
 def simpan_vektor_embedding_ke_npy(

@@ -6,6 +6,7 @@ serta mencocokkan vektor embedding 512-D menggunakan jarak Euclidean dan batas a
 
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -14,6 +15,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import cv2
 import numpy as np
+import torch
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -48,11 +50,14 @@ from facenet.embedding_generator import (
     muat_model_hasil_training_facenet,
     ambil_metadata_model_facenet_aktif,
     ekstrak_vektor_embedding_wajah,
+    ekstrak_batch_embedding_wajah_tahan_tolehan,
     ekstrak_embedding_wajah_tahan_tolehan as ekstrak_embedding_tahan_tolehan_batched,
     pilih_perangkat_komputasi_facenet,
 )
 from recognition.embedding_matcher import (
+    SELISIH_MARGIN_UNKNOWN_DEFAULT,
     muat_semua_database_embedding_aktor,
+    muat_database_embedding_unknown,
     muat_embedding_satu_aktor,
     validasi_sinkronisasi_manifest_dan_model,
     cari_kecocokan_aktor_terdekat,
@@ -62,6 +67,7 @@ from recognition.embedding_matcher import (
 MODEL_YOLO_AKTIF = None
 MODEL_FACENET_AKTIF = None
 KAMUS_EMBEDDING_AKTOR_AKTIF: dict = {}
+DAFTAR_EMBEDDING_UNKNOWN_AKTIF: list[np.ndarray] = []
 GALLERY_EMBEDDING_SINKRON: bool = False
 PESAN_SINKRONISASI_GALLERY: str = "Belum diverifikasi."
 _MTIME_BOBOT_FACENET: float = 0.0
@@ -79,9 +85,17 @@ PATH_LAPORAN_KALIBRASI_THRESHOLD = (
 
 def ambil_batas_ambang_jarak_aktif() -> float:
     """
-    Membaca nilai batas_ambang_jarak_optimal hasil kalibrasi F1-Score dari laporan evaluasi Tahap 04
-    apabila tersedia, atau menggunakan nilai standar BATAS_AMBANG_JARAK_EUCLIDEAN (0.85).
+    Membaca nilai batas_ambang_jarak_optimal hasil kalibrasi Tahap 04 apabila tersedia,
+    dengan dukungan override opsional lewat environment variable FACE_DISTANCE_THRESHOLD_OVERRIDE
+    untuk pengujian ketatnya threshold di kamera web.
     """
+    override_env = os.getenv("FACE_DISTANCE_THRESHOLD_OVERRIDE", "").strip()
+    if override_env:
+        try:
+            return float(override_env)
+        except ValueError:
+            pass
+
     if PATH_LAPORAN_KALIBRASI_THRESHOLD.exists():
         try:
             isi_laporan = json.loads(PATH_LAPORAN_KALIBRASI_THRESHOLD.read_text(encoding="utf-8"))
@@ -93,13 +107,27 @@ def ambil_batas_ambang_jarak_aktif() -> float:
     return float(BATAS_AMBANG_JARAK_EUCLIDEAN)
 
 
+def ambil_selisih_margin_unknown_aktif() -> float:
+    """Membaca margin pembanding gallery Unknown yang dikalibrasi Tahap 04."""
+    if PATH_LAPORAN_KALIBRASI_THRESHOLD.exists():
+        try:
+            isi_laporan = json.loads(PATH_LAPORAN_KALIBRASI_THRESHOLD.read_text(encoding="utf-8"))
+            konfigurasi_matcher = isi_laporan.get("konfigurasi_matcher", {})
+            nilai_margin = konfigurasi_matcher.get("selisih_margin_unknown")
+            if nilai_margin is not None:
+                return float(nilai_margin)
+        except Exception:
+            pass
+    return float(SELISIH_MARGIN_UNKNOWN_DEFAULT)
+
+
 def pastikan_model_hasil_training_siap(wajib_sinkron_manifest: bool = True) -> tuple[bool, str]:
     """
     Memeriksa dan memuat bobot hasil_training_yolov8_wajah.pt serta hasil_training_facenet_aktor.pth
     ke memori GPU RTX 4060, sekaligus memvalidasi kecocokan 64-karakter SHA-256 model_signature,
     preprocessing_signature, arsitektur, dan dimensi_embedding terhadap python/embeddings/manifest.json.
     """
-    global MODEL_YOLO_AKTIF, MODEL_FACENET_AKTIF, KAMUS_EMBEDDING_AKTOR_AKTIF
+    global MODEL_YOLO_AKTIF, MODEL_FACENET_AKTIF, KAMUS_EMBEDDING_AKTOR_AKTIF, DAFTAR_EMBEDDING_UNKNOWN_AKTIF
     global GALLERY_EMBEDDING_SINKRON, PESAN_SINKRONISASI_GALLERY
     global _MTIME_BOBOT_FACENET, _MTIME_MANIFEST_EMBEDDING
 
@@ -147,6 +175,7 @@ def pastikan_model_hasil_training_siap(wajib_sinkron_manifest: bool = True) -> t
                 or abs(mtime_man_baru - _MTIME_MANIFEST_EMBEDDING) > 1e-3
             ):
                 KAMUS_EMBEDDING_AKTOR_AKTIF = muat_semua_database_embedding_aktor(BASE_DIR / "embeddings")
+                DAFTAR_EMBEDDING_UNKNOWN_AKTIF = muat_database_embedding_unknown(BASE_DIR / "embeddings")
                 _MTIME_MANIFEST_EMBEDDING = mtime_man_baru
 
         if wajib_sinkron_manifest and not sinkron:
@@ -176,7 +205,7 @@ async def siklus_hidup_service(aplikasi: FastAPI):
     Memuat model YOLOv8, FaceNet, dan database embedding referensi (.npy)
     saat server dinyalakan agar inferensi kamera real-time berjalan tanpa jeda inisialisasi.
     """
-    global KAMUS_EMBEDDING_AKTOR_AKTIF
+    global KAMUS_EMBEDDING_AKTOR_AKTIF, DAFTAR_EMBEDDING_UNKNOWN_AKTIF
     perangkat_yolo = pilih_perangkat_komputasi_yolo()
     perangkat_facenet = pilih_perangkat_komputasi_facenet()
     print(f"[YOLO Service] Perangkat Komputasi Aktif: YOLO={perangkat_yolo} | FaceNet={perangkat_facenet}")
@@ -185,6 +214,7 @@ async def siklus_hidup_service(aplikasi: FastAPI):
     print(f"[Pipeline Service] Status Model: {pesan_status}")
 
     KAMUS_EMBEDDING_AKTOR_AKTIF = muat_semua_database_embedding_aktor()
+    DAFTAR_EMBEDDING_UNKNOWN_AKTIF = muat_database_embedding_unknown()
     print(
         f"[Recognition Service] Database embedding dimuat untuk {len(KAMUS_EMBEDDING_AKTOR_AKTIF)} aktor: "
         f"{list(KAMUS_EMBEDDING_AKTOR_AKTIF.keys())}"
@@ -238,8 +268,10 @@ def periksa_kesehatan_service():
         "yolo_loaded": MODEL_YOLO_AKTIF is not None,
         "facenet_loaded": MODEL_FACENET_AKTIF is not None,
         "actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
+        "unknown_embeddings_loaded": len(DAFTAR_EMBEDDING_UNKNOWN_AKTIF),
         "actors_list": list(KAMUS_EMBEDDING_AKTOR_AKTIF.keys()),
         "distance_threshold": round(ambil_batas_ambang_jarak_aktif(), 4),
+        "unknown_margin": round(ambil_selisih_margin_unknown_aktif(), 4),
         "confidence_threshold": BATAS_CONFIDENCE_DETEKSI_YOLO,
         "embedding_dim": dimensi_aktif,
         "model_signature": meta_model.get("model_signature"),
@@ -488,7 +520,7 @@ async def bersihkan_aktor_yatim_endpoint(request: Request):
     Membersihkan folder non-target yatim serta file camp_files yatim pada aktor yang tidak lagi
     terdaftar aktif di MySQL, sambil melindungi seluruh research_files milik 7 aktor penelitian.
     """
-    global KAMUS_EMBEDDING_AKTOR_AKTIF
+    global KAMUS_EMBEDDING_AKTOR_AKTIF, DAFTAR_EMBEDDING_UNKNOWN_AKTIF
     try:
         isi_body = await request.json()
     except Exception:
@@ -807,14 +839,18 @@ async def hapus_seluruh_aktor_endpoint(request: Request):
 @app.post("/reload-embeddings")
 def muat_ulang_semua_embedding_endpoint():
     """Memuat ulang seluruh file .npy dari python/embeddings/ serta memastikan model terbaru aktif."""
-    global KAMUS_EMBEDDING_AKTOR_AKTIF
+    global KAMUS_EMBEDDING_AKTOR_AKTIF, DAFTAR_EMBEDDING_UNKNOWN_AKTIF
     pastikan_model_hasil_training_siap()
     KAMUS_EMBEDDING_AKTOR_AKTIF = muat_semua_database_embedding_aktor(
+        folder_dasar_embedding=BASE_DIR / "embeddings"
+    )
+    DAFTAR_EMBEDDING_UNKNOWN_AKTIF = muat_database_embedding_unknown(
         folder_dasar_embedding=BASE_DIR / "embeddings"
     )
     return {
         "status": "success",
         "actors_loaded": len(KAMUS_EMBEDDING_AKTOR_AKTIF),
+        "unknown_embeddings_loaded": len(DAFTAR_EMBEDDING_UNKNOWN_AKTIF),
         "actors_list": list(KAMUS_EMBEDDING_AKTOR_AKTIF.keys()),
     }
 
@@ -888,11 +924,47 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
     )
     durasi_yolo_ms = round((time.perf_counter() - waktu_mulai_yolo) * 1000, 2)
 
-    daftar_wajah_keluaran = []
     waktu_mulai_facenet = time.perf_counter()
+    daftar_indeks_crop_valid = [
+        indeks_deteksi
+        for indeks_deteksi, item_deteksi in enumerate(daftar_deteksi_yolo)
+        if str(item_deteksi.get("crop_status", "valid")) == "valid"
+        and item_deteksi.get("crop") is not None
+        and getattr(item_deteksi.get("crop"), "size", 0) > 0
+    ]
+    kamus_embedding_per_deteksi: dict[int, np.ndarray] = {}
+    galat_embedding_batch: Exception | None = None
+
+    if daftar_indeks_crop_valid:
+        try:
+            perangkat_facenet = next(MODEL_FACENET_AKTIF.parameters()).device
+            if perangkat_facenet.type == "cuda":
+                torch.cuda.synchronize(perangkat_facenet)
+
+            daftar_potongan_valid = [
+                daftar_deteksi_yolo[indeks_deteksi]["crop"]
+                for indeks_deteksi in daftar_indeks_crop_valid
+            ]
+            daftar_embedding_valid = ekstrak_batch_embedding_wajah_tahan_tolehan(
+                daftar_potongan_valid,
+                model_facenet_aktif=MODEL_FACENET_AKTIF,
+            )
+
+            if perangkat_facenet.type == "cuda":
+                torch.cuda.synchronize(perangkat_facenet)
+
+            kamus_embedding_per_deteksi = dict(
+                zip(daftar_indeks_crop_valid, daftar_embedding_valid, strict=True)
+            )
+        except Exception as galat_batch:
+            galat_embedding_batch = galat_batch
+
+    durasi_facenet_ms = round((time.perf_counter() - waktu_mulai_facenet) * 1000, 2)
+
+    daftar_wajah_keluaran = []
     total_durasi_matching_ms = 0.0
 
-    for item_deteksi in daftar_deteksi_yolo:
+    for indeks_deteksi, item_deteksi in enumerate(daftar_deteksi_yolo):
         koordinat_bbox = item_deteksi["bbox"]
         skor_confidence = float(item_deteksi["confidence"])
         potongan_wajah = item_deteksi.get("crop")
@@ -918,7 +990,10 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
 
         if status_crop == "valid" and potongan_wajah is not None and getattr(potongan_wajah, "size", 0) > 0:
             try:
-                vektor_embedding_wajah = ekstrak_embedding_wajah_tahan_tolehan(potongan_wajah)
+                if galat_embedding_batch is not None:
+                    raise galat_embedding_batch
+
+                vektor_embedding_wajah = kamus_embedding_per_deteksi.get(indeks_deteksi)
                 if vektor_embedding_wajah is not None and len(vektor_embedding_wajah) == dimensi_aktif:
                     data_satu_wajah["embedding_dim"] = int(len(vektor_embedding_wajah))
                     data_satu_wajah["facenet_status"] = "success"
@@ -928,6 +1003,8 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
                         vektor_embedding_wajah,
                         KAMUS_EMBEDDING_AKTOR_AKTIF,
                         batas_ambang_jarak=batas_ambang_aktif,
+                        daftar_embedding_unknown=DAFTAR_EMBEDDING_UNKNOWN_AKTIF,
+                        selisih_margin_unknown=ambil_selisih_margin_unknown_aktif(),
                     )
                     total_durasi_matching_ms += (time.perf_counter() - waktu_mulai_cocok) * 1000
 
@@ -941,6 +1018,8 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
                     data_satu_wajah["second_actor"] = hasil_pencocokan.get("second_actor")
                     data_satu_wajah["second_score"] = hasil_pencocokan.get("second_score")
                     data_satu_wajah["margin_diff"] = hasil_pencocokan.get("margin_diff")
+                    data_satu_wajah["unknown_distance"] = hasil_pencocokan.get("unknown_distance")
+                    data_satu_wajah["unknown_margin"] = hasil_pencocokan.get("unknown_margin")
                     data_satu_wajah["status"] = hasil_pencocokan["status"]
                     data_satu_wajah["rejection_reason"] = hasil_pencocokan.get("rejection_reason")
                 else:
@@ -952,7 +1031,6 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
 
         daftar_wajah_keluaran.append(data_satu_wajah)
 
-    durasi_facenet_ms = round((time.perf_counter() - waktu_mulai_facenet) * 1000, 2)
     durasi_total_ms = round((time.perf_counter() - waktu_mulai_total) * 1000, 2)
     jumlah_terproses = sum(1 for f in daftar_wajah_keluaran if f["facenet_status"] == "success")
     jumlah_dikenali = sum(1 for f in daftar_wajah_keluaran if f.get("status") == "known")
@@ -971,6 +1049,7 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
         "inference_time_ms": durasi_total_ms,
         "yolo_time_ms": durasi_yolo_ms,
         "facenet_time_ms": durasi_facenet_ms,
+        "embedding_time_ms": durasi_facenet_ms,
         "recognition_time_ms": round(total_durasi_matching_ms, 2),
     }
 

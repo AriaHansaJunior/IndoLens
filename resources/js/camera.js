@@ -14,7 +14,7 @@ const CameraCapture = {
     // Frame Pipeline State
     isPipelineActive: false,
     pipelineIntervalId: null,
-    pipelineTargetFps: 14,
+    pipelineTargetFps: 20,
     pipelineStartTime: null,
     totalFramesIngested: 0,
     totalManualSnapshots: 0,
@@ -26,7 +26,7 @@ const CameraCapture = {
     yoloCtx: null,
     diffCanvas: null,
     diffCtx: null,
-    YOLO_SEND_MAX_EDGE: 960,
+    YOLO_SEND_MAX_EDGE: 720,
     DESKTOP_JPEG_QUALITY: 0.85,
     MOBILE_SEND_MAX_EDGE: 480,
     MOBILE_PIPELINE_FPS: 8,
@@ -786,18 +786,20 @@ const CameraCapture = {
                     this.latestDetections
                 );
 
-                await this.resolveKnownActors(this.latestDetections);
                 this.renderDetectedFacesList(this.latestDetections);
-
-                if (this.videoState === 'paused') {
-                    this.showPauseActionOverlay();
-                } else {
+                this.resolveKnownActors(this.latestDetections).then(() => {
+                    if (this.latestDetections !== data.faces || !this.isStreaming || !this.isPipelineActive) return;
+                    this.renderDetectedFacesList(this.latestDetections);
+                    if (this.videoState === 'paused') {
+                        this.showPauseActionOverlay();
+                        return;
+                    }
                     const liveKnown = (this.latestDetections || []).filter(f => f.status === 'known' && f.db_record && f.db_record.full_name);
                     if (liveKnown.length > 0 && (performance.now() - this.lastActiveSyncTime > 1500)) {
                         const names = [...new Set(liveKnown.map(f => f.db_record.full_name))];
                         this.syncActiveActors(names);
                     }
-                }
+                });
             }
         } catch (err) {
             hadFetchError = true;

@@ -161,17 +161,8 @@ def tambang_triplet_online_dua_jalur(
             urutan_neg_rand = torch.argsort(jarak_ke_random, descending=False)
             nilai_d_neg_rand_terdekat = float(jarak_ke_random[int(urutan_neg_rand[0].item())].item())
 
-            # Memilih negatif random pertama: utamakan semi-hard atau negatif ke-2 terdekat agar tidak mengejar 1 outlier ekstrem
-            masker_sh_rand = (jarak_ke_random > nilai_d_pos_utama) & (
-                jarak_ke_random < (nilai_d_pos_utama + float(batas_margin_random))
-            )
-            if masker_sh_rand.any():
-                kandidat_sh_r = indeks_random[masker_sh_rand]
-                jarak_sh_r = jarak_ke_random[masker_sh_rand]
-                idx_n_rand_1 = int(kandidat_sh_r[int(torch.argmin(jarak_sh_r).item())].item())
-            else:
-                idx_n_rand_1 = int(indeks_random[int(urutan_neg_rand[0].item())].item())
-
+            # Fokus mendorong 2 negatif random paling dekat (hardest & 2nd-hardest) agar wajah satu-domain benar-benar menjauh dari aktor
+            idx_n_rand_1 = int(indeks_random[int(urutan_neg_rand[0].item())].item())
             idx_urut_rand_2 = min(1, len(urutan_neg_rand) - 1)
             idx_n_rand_2 = int(indeks_random[int(urutan_neg_rand[idx_urut_rand_2].item())].item())
 
@@ -245,6 +236,26 @@ def tambang_triplet_online_dua_jalur(
         "jumlah_triplet_random": len(daftar_anchor_rand_idx),
     }
     return loss_triplet_aktor, loss_triplet_random, statistik_gabungan
+
+
+def hitung_loss_kekompakan_aktor(
+    vektor_batch: torch.Tensor,
+    label_batch: torch.Tensor,
+) -> torch.Tensor:
+    """Mengurangi jarak pasangan lintas-foto aktor yang sama tanpa memasukkan wajah random ke klaster aktor."""
+    daftar_loss_pasangan: list[torch.Tensor] = []
+    for label_aktor in torch.unique(label_batch):
+        if int(label_aktor.item()) < 0 or int(label_aktor.item()) >= 1000:
+            continue
+        vektor_satu_aktor = vektor_batch[label_batch == label_aktor]
+        if len(vektor_satu_aktor) < 2:
+            continue
+        jarak_pasangan = torch.pdist(vektor_satu_aktor, p=2.0)
+        if jarak_pasangan.numel() > 0:
+            daftar_loss_pasangan.append(torch.mean(jarak_pasangan.pow(2)))
+    if not daftar_loss_pasangan:
+        return vektor_batch.new_tensor(0.0)
+    return torch.mean(torch.stack(daftar_loss_pasangan))
 
 
 # Menyediakan alias kompatibilitas pemanggilan modul
@@ -386,6 +397,8 @@ class AntreanShuffleBatchPK:
         self,
         peta_sampel_aktor: dict[str, dict[str, list[str]] | list[str]],
         daftar_random: dict[str, list[str]] | list[str],
+        kunci_random_prioritas: set[str] | list[str] | None = None,
+        rasio_random_prioritas: float = 0.50,
     ):
         self.kelompok_per_aktor: dict[str, dict[str, list[str]]] = {}
         for slug, isi in peta_sampel_aktor.items():
@@ -399,8 +412,19 @@ class AntreanShuffleBatchPK:
         else:
             self.peta_orang_random = {f"tunggal_{i}": [p] for i, p in enumerate(daftar_random)}
 
+        set_prio_input = set(kunci_random_prioritas or [])
+        self.kunci_random_prioritas: list[str] = sorted(
+            [k for k in self.peta_orang_random.keys() if k in set_prio_input]
+        )
+        self.kunci_random_umum: list[str] = sorted(
+            [k for k in self.peta_orang_random.keys() if k not in set_prio_input]
+        )
+        self.rasio_random_prioritas = float(rasio_random_prioritas)
+
         self.antrean_kunci_aktor: dict[str, list[str]] = {}
         self.antrean_kunci_random: list[str] = []
+        self.antrean_kunci_random_prioritas: list[str] = []
+        self.antrean_kunci_random_umum: list[str] = []
 
     def ambil_k_kunci_unik_aktor(
         self,
@@ -438,34 +462,86 @@ class AntreanShuffleBatchPK:
 
         return terpilih
 
+    def _ambil_dari_subantrean(
+        self,
+        semua_kunci: list[str],
+        antrean_aktif: list[str],
+        target_jumlah: int,
+        set_sudah_dipilih: set[str],
+        generator_acak: random.Random,
+    ) -> list[str]:
+        terpilih: list[str] = []
+        target_aman = min(int(target_jumlah), len([k for k in semua_kunci if k not in set_sudah_dipilih]))
+        while len(terpilih) < target_aman:
+            if not antrean_aktif:
+                siklus_baru = [k for k in semua_kunci if k not in set_sudah_dipilih]
+                if not siklus_baru:
+                    break
+                generator_acak.shuffle(siklus_baru)
+                antrean_aktif.extend(siklus_baru)
+            kandidat = antrean_aktif.pop(0)
+            if kandidat not in set_sudah_dipilih:
+                terpilih.append(kandidat)
+                set_sudah_dipilih.add(kandidat)
+        return terpilih
+
     def ambil_m_kunci_unik_random(
         self,
         jumlah_m: int,
         generator_acak: random.Random,
     ) -> list[str]:
-        """Mengambil jumlah_m sampel orang random unik dari shuffle queue."""
+        """
+        Mengambil jumlah_m sampel orang random unik dari shuffle queue.
+        Apabila tersedia sampel negatif satu-domain (kunci_random_prioritas), membagi kuota secara
+        terstratifikasi (50% satu-domain + 50% umum) agar foto negatif satu-domain tidak tenggelam.
+        """
         semua_kunci_rand = sorted(self.peta_orang_random.keys())
         if not semua_kunci_rand or jumlah_m <= 0:
             return []
 
         target_m = min(int(jumlah_m), len(semua_kunci_rand))
-        terpilih: list[str] = []
         set_terpilih: set[str] = set()
 
-        while len(terpilih) < target_m:
-            if not self.antrean_kunci_random:
-                siklus_baru = [k for k in semua_kunci_rand if k not in set_terpilih]
-                if not siklus_baru:
-                    break
-                generator_acak.shuffle(siklus_baru)
-                self.antrean_kunci_random.extend(siklus_baru)
+        if self.kunci_random_prioritas:
+            target_prio = min(
+                len(self.kunci_random_prioritas),
+                max(1, int(round(target_m * self.rasio_random_prioritas))),
+            )
+            terpilih_prio = self._ambil_dari_subantrean(
+                self.kunci_random_prioritas,
+                self.antrean_kunci_random_prioritas,
+                target_prio,
+                set_terpilih,
+                generator_acak,
+            )
+            sisa_umum = target_m - len(terpilih_prio)
+            terpilih_umum = self._ambil_dari_subantrean(
+                self.kunci_random_umum,
+                self.antrean_kunci_random_umum,
+                sisa_umum,
+                set_terpilih,
+                generator_acak,
+            )
+            gabungan = terpilih_prio + terpilih_umum
+            if len(gabungan) < target_m:
+                gabungan.extend(
+                    self._ambil_dari_subantrean(
+                        semua_kunci_rand,
+                        self.antrean_kunci_random,
+                        target_m - len(gabungan),
+                        set_terpilih,
+                        generator_acak,
+                    )
+                )
+            return gabungan
 
-            kandidat = self.antrean_kunci_random.pop(0)
-            if kandidat not in set_terpilih:
-                terpilih.append(kandidat)
-                set_terpilih.add(kandidat)
-
-        return terpilih
+        return self._ambil_dari_subantrean(
+            semua_kunci_rand,
+            self.antrean_kunci_random,
+            target_m,
+            set_terpilih,
+            generator_acak,
+        )
 
 
 def bentuk_satu_batch_pk_dan_random(
@@ -563,6 +639,7 @@ def latih_model_facenet_triplet_loss(
     batas_margin_triplet: float = konfig.BATAS_MARGIN_TRIPLET_LOSS,
     batas_margin_random: float = konfig.BATAS_MARGIN_TRIPLET_RANDOM,
     bobot_loss_random: float = konfig.BOBOT_LOSS_TRIPLET_RANDOM,
+    bobot_loss_kekompakan_aktor: float = konfig.BOBOT_LOSS_KEKOMPAKAN_AKTOR,
     dimensi_embedding: int = konfig.DIMENSI_VEKTOR_EMBEDDING_FACENET,
 ) -> dict:
     """
@@ -588,6 +665,13 @@ def latih_model_facenet_triplet_loss(
     peta_train_aktor, peta_val_aktor, random_train, random_val = pisahkan_tensor_aktor_train_dan_val(
         manifest_crop
     )
+    kunci_random_satu_domain = {
+        str(item_r.get("id_orang") or f"tunggal_{Path(item_r['path_tensor_npy']).stem}")
+        for item_r in manifest_crop.get("orang_random", [])
+        if item_r.get("kelompok_domain_negatif") == "satu_domain" and item_r.get("path_tensor_npy")
+    }
+    jumlah_satu_domain_train = len([k for k in random_train if k in kunci_random_satu_domain])
+    jumlah_satu_domain_val = len([k for k in random_val if k in kunci_random_satu_domain])
     daftar_slug_aktor = sorted(peta_train_aktor.keys())
     if not daftar_slug_aktor:
         raise RuntimeError("Tidak ditemukan tensor wajah aktor untuk dilatih pada manifest preprocessing.")
@@ -613,7 +697,10 @@ def latih_model_facenet_triplet_loss(
         f"[*] Arsitektur & Parameter      : {meta_arsitektur['arsitektur']} (v{meta_arsitektur['checkpoint_version']}) | "
         f"{meta_arsitektur['total_parameter']:,} parameter | Dimensi = {meta_arsitektur['dimensi_embedding']}-D"
     )
-    print(f"[*] Jumlah Aktor & Orang Random : {jumlah_aktor_p} aktor | Train Random={len(random_train)}, Val Random={len(random_val)}")
+    print(
+        f"[*] Jumlah Aktor & Orang Random : {jumlah_aktor_p} aktor | Train Random={len(random_train)} "
+        f"(Satu-Domain={jumlah_satu_domain_train}), Val Random={len(random_val)} (Satu-Domain={jumlah_satu_domain_val})"
+    )
     print(f"[*] Target Epoch & Patience     : Maks {jumlah_epoch} Epoch (Early Stopping Patience = {batas_patience})")
     print(
         f"[*] Komposisi Batch PK + Random : Train = ({jumlah_aktor_p}x{jumlah_foto_per_aktor_train}) + {jumlah_random_train_aktif} = {ukuran_batch_train_aktual} sampel "
@@ -621,7 +708,8 @@ def latih_model_facenet_triplet_loss(
     )
     print(
         f"[*] Rumus Fungsi Loss Murni     : L_total = L_triplet_aktor(m={batas_margin_triplet}) + "
-        f"{bobot_loss_random} * L_triplet_random(m={batas_margin_random})"
+        f"{bobot_loss_random} * L_triplet_random(m={batas_margin_random}) + "
+        f"{bobot_loss_kekompakan_aktor} * L_kekompakan_aktor"
     )
 
     fungsi_loss_triplet_aktor = FungsiTripletMarginLoss(batas_margin=batas_margin_triplet)
@@ -639,7 +727,12 @@ def latih_model_facenet_triplet_loss(
         eta_min=laju_belajar_awal * 0.05,
     )
 
-    antrean_train = AntreanShuffleBatchPK(peta_train_aktor, random_train)
+    antrean_train = AntreanShuffleBatchPK(
+        peta_train_aktor,
+        random_train,
+        kunci_random_prioritas=kunci_random_satu_domain,
+        rasio_random_prioritas=0.50,
+    )
 
     waktu_mulai = time.time()
     riwayat_epoch = []
@@ -655,7 +748,12 @@ def latih_model_facenet_triplet_loss(
         generator_train = random.Random(konfig.NILAI_SEED_ACAK + (nomor_epoch * 1009))
         # Seed validasi dikunci tetap di setiap epoch agar perbandingan ValLoss dari Epoch 1 s/d 60 deterministik
         generator_val = random.Random(konfig.NILAI_SEED_ACAK + 77777)
-        antrean_val_tetap = AntreanShuffleBatchPK(peta_val_aktor, random_val)
+        antrean_val_tetap = AntreanShuffleBatchPK(
+            peta_val_aktor,
+            random_val,
+            kunci_random_prioritas=kunci_random_satu_domain,
+            rasio_random_prioritas=0.50,
+        )
 
         jaringan_facenet.train()
 
@@ -665,6 +763,7 @@ def latih_model_facenet_triplet_loss(
         )
 
         akumulasi_loss_train = 0.0
+        akumulasi_loss_kekompakan_train = 0.0
         akumulasi_benar_train = 0.0
         jumlah_batch_train = 0
 
@@ -703,12 +802,18 @@ def latih_model_facenet_triplet_loss(
                 batas_margin_random=batas_margin_random,
             )
 
-            loss_total = loss_triplet_aktor + (float(bobot_loss_random) * loss_triplet_random)
+            loss_kekompakan_aktor = hitung_loss_kekompakan_aktor(vektor_batch, label_batch)
+            loss_total = (
+                loss_triplet_aktor
+                + (float(bobot_loss_random) * loss_triplet_random)
+                + (float(bobot_loss_kekompakan_aktor) * loss_kekompakan_aktor)
+            )
             loss_total.backward()
             torch.nn.utils.clip_grad_norm_(daftar_parameter_dilatih, max_norm=2.0)
             optimizer_adamw.step()
 
             akumulasi_loss_train += float(loss_total.item())
+            akumulasi_loss_kekompakan_train += float(loss_kekompakan_aktor.item())
             akumulasi_benar_train += stat_batch["persentase_jarak_benar"]
             jumlah_batch_train += 1
 
@@ -734,6 +839,7 @@ def latih_model_facenet_triplet_loss(
         jaringan_facenet.eval()
 
         akumulasi_loss_val = 0.0
+        akumulasi_loss_kekompakan_val = 0.0
         akumulasi_jarak_pos_val = 0.0
         akumulasi_jarak_neg_val = 0.0
         akumulasi_jarak_rand_val = 0.0
@@ -775,10 +881,15 @@ def latih_model_facenet_triplet_loss(
                     batas_margin_aktor=batas_margin_triplet,
                     batas_margin_random=batas_margin_random,
                 )
-                # Menggunakan bobot_loss_random yang identik (0.85) antara fase training dan fase validasi
-                loss_val_gabungan = loss_val_aktor + (float(bobot_loss_random) * loss_val_random)
+                loss_kekompakan_val = hitung_loss_kekompakan_aktor(vektor_val, label_val)
+                loss_val_gabungan = (
+                    loss_val_aktor
+                    + (float(bobot_loss_random) * loss_val_random)
+                    + (float(bobot_loss_kekompakan_aktor) * loss_kekompakan_val)
+                )
 
                 akumulasi_loss_val += float(loss_val_gabungan.item())
+                akumulasi_loss_kekompakan_val += float(loss_kekompakan_val.item())
                 akumulasi_jarak_pos_val += stat_val["rata_jarak_positif"]
                 akumulasi_jarak_neg_val += stat_val["rata_jarak_negatif"]
                 akumulasi_jarak_rand_val += stat_val["rata_jarak_random"]
@@ -791,8 +902,10 @@ def latih_model_facenet_triplet_loss(
                         kumpulan_vektor_val_epoch.append(baris_v)
 
         rata_loss_train = round(akumulasi_loss_train / max(1, jumlah_batch_train), 4)
+        rata_loss_kekompakan_train = round(akumulasi_loss_kekompakan_train / max(1, jumlah_batch_train), 4)
         rata_benar_train = round(akumulasi_benar_train / max(1, jumlah_batch_train), 2)
         rata_loss_val = round(akumulasi_loss_val / max(1, jumlah_batch_val), 4)
+        rata_loss_kekompakan_val = round(akumulasi_loss_kekompakan_val / max(1, jumlah_batch_val), 4)
         rata_jarak_pos = round(akumulasi_jarak_pos_val / max(1, jumlah_batch_val), 4)
         rata_jarak_neg = round(akumulasi_jarak_neg_val / max(1, jumlah_batch_val), 4)
         rata_jarak_rand = round(akumulasi_jarak_rand_val / max(1, jumlah_batch_val), 4)
@@ -802,8 +915,10 @@ def latih_model_facenet_triplet_loss(
         data_satu_epoch = {
             "epoch": nomor_epoch,
             "train_total_loss": rata_loss_train,
+            "train_loss_kekompakan_aktor": rata_loss_kekompakan_train,
             "train_triplet_accuracy_persen": rata_benar_train,
             "val_triplet_loss": rata_loss_val,
+            "val_loss_kekompakan_aktor": rata_loss_kekompakan_val,
             "val_jarak_positif": rata_jarak_pos,
             "val_jarak_negatif": rata_jarak_neg,
             "val_jarak_random": rata_jarak_rand,
@@ -844,6 +959,7 @@ def latih_model_facenet_triplet_loss(
                     "margin_triplet_aktor": float(batas_margin_triplet),
                     "margin_triplet_random": float(batas_margin_random),
                     "bobot_loss_random": float(bobot_loss_random),
+                    "bobot_loss_kekompakan_aktor": float(bobot_loss_kekompakan_aktor),
                     "epoch_terbaik": epoch_terbaik,
                     "val_triplet_loss_terbaik": val_loss_terbaik,
                     "val_triplet_accuracy_persen": akurasi_triplet_terbaik,
@@ -901,6 +1017,7 @@ def latih_model_facenet_triplet_loss(
             "margin_triplet_aktor": float(batas_margin_triplet),
             "margin_triplet_random": float(batas_margin_random),
             "bobot_loss_random": float(bobot_loss_random),
+            "bobot_loss_kekompakan_aktor": float(bobot_loss_kekompakan_aktor),
         },
         "jumlah_epoch_dijalankan": len(riwayat_epoch),
         "epoch_terbaik": epoch_terbaik,

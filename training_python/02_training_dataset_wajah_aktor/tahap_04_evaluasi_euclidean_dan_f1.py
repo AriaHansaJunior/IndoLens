@@ -27,11 +27,14 @@ from recognition.embedding_matcher import (
     BOBOT_TOPK_MATCHER,
     JUMLAH_TOPK_MATCHER,
     SELISIH_MARGIN_AMBIGUITAS_DEFAULT,
+    SELISIH_MARGIN_UNKNOWN_DEFAULT,
     muat_semua_database_embedding_aktor,
+    muat_database_embedding_unknown,
     validasi_sinkronisasi_manifest_dan_model,
     bentuk_centroid_tahan_outlier,
     hitung_peringkat_kandidat_aktor,
     evaluasi_keputusan_kandidat_aktor,
+    hitung_jarak_unknown_terdekat,
 )
 from recognition.threshold import format_nama_tampilan_aktor
 from evaluation.confusion_matrix import (
@@ -229,6 +232,7 @@ def kumpulkan_probe_validasi_bebas_leakage(
                 "nama_file_npy": None,
                 "split": "val",
                 "tipe_data": "orang_random_unknown_val",
+                "kelompok_domain_negatif": str(item_rand.get("kelompok_domain_negatif", "umum")),
             }
         )
 
@@ -239,6 +243,7 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     path_bobot_facenet: Path = konfig.FILE_BOBOT_HASIL_TRAINING_FACENET,
     folder_embedding_produksi: Path = konfig.FOLDER_EMBEDDING_PRODUKSI,
     selisih_margin_ambiguitas: float = SELISIH_MARGIN_AMBIGUITAS_DEFAULT,
+    selisih_margin_unknown: float = SELISIH_MARGIN_UNKNOWN_DEFAULT,
     jumlah_topk: int = JUMLAH_TOPK_MATCHER,
 ) -> dict:
     """
@@ -282,7 +287,33 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
             "Jalankan Tahap 03 (buat_database_embedding_referensi) terlebih dahulu."
         )
 
+    daftar_embedding_unknown_train = muat_database_embedding_unknown(
+        folder_dasar_embedding=folder_embedding_produksi,
+        subset_split="train",
+    )
+    if not daftar_embedding_unknown_train:
+        raise RuntimeError(
+            "Gallery Unknown Train kosong. Jalankan ulang Tahap 03 untuk membentuk embedding orang_random."
+        )
+
     manifest_crop = json.loads(path_manifest_crop.read_text(encoding="utf-8"))
+    _, _, peta_random_train, peta_random_val = pisahkan_tensor_aktor_train_dan_val(manifest_crop)
+    path_random_train = {
+        str(Path(path_tensor).resolve())
+        for daftar_path in peta_random_train.values()
+        for path_tensor in daftar_path
+    }
+    path_random_val = {
+        str(Path(path_tensor).resolve())
+        for daftar_path in peta_random_val.values()
+        for path_tensor in daftar_path
+    }
+    path_random_bocor = sorted(path_random_train & path_random_val)
+    if path_random_bocor:
+        raise RuntimeError(
+            "Data Leakage Unknown terdeteksi: sampel orang_random berada pada Train Gallery dan Validation Probe. "
+            "Perbaiki split orang_random di Tahap 01 sebelum menjalankan evaluasi."
+        )
     waktu_mulai = time.time()
 
     total_gallery_train = sum(len(v) for v in kamus_gallery_train.values())
@@ -295,7 +326,7 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     total_probe_random_val = len(daftar_vektor_random_val)
 
     print("=" * 78)
-    print("  TAHAP 04: KALIBRASI & EVALUASI VALIDASI (TRAIN GALLERY VS VALIDATION PROBE)")
+    print("  TAHAP 04: EVALUASI EUCLIDEAN DISTANCE, KALIBRASI THRESHOLD, & CONFUSION MATRIX")
     print("=" * 78)
     print(f"[*] Perangkat Komputasi GPU     : {info_perangkat_gpu['nama_gpu']}")
     print(
@@ -304,11 +335,12 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     )
     print(
         f"[*] Komposisi Protokol Evaluasi : Gallery Train = {total_gallery_train} foto ({len(kamus_gallery_train)} aktor) | "
-        f"Probe Aktor Val = {total_probe_aktor_val} foto | Probe Random Val = {total_probe_random_val} foto"
+        f"Probe Aktor Val = {total_probe_aktor_val} foto | Probe Random Val = {total_probe_random_val} foto | "
+        f"Gallery Unknown Train = {len(daftar_embedding_unknown_train)} foto"
     )
     print(
         f"[*] Konfigurasi Matcher Resmi   : {BOBOT_CENTROID_MATCHER}*Centroid + {BOBOT_TOPK_MATCHER}*Top-{JUMLAH_TOPK_MATCHER} | "
-        f"Ambiguity Margin = {selisih_margin_ambiguitas} | Sweep Threshold = 0.00 s/d 2.00"
+        f"Ambiguity Margin = {selisih_margin_ambiguitas} | Unknown Margin = {selisih_margin_unknown} | Sweep Threshold = 0.00 s/d 2.00"
     )
 
     distribusi_jarak = hitung_distribusi_jarak_intra_dan_inter_kelas(
@@ -325,6 +357,7 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     }
 
     cache_peringkat_probe: list[dict] = []
+    jumlah_probe_satu_domain_val = 0
     for sampel in daftar_probe_val:
         vektor_uji = np.asarray(sampel["vektor_embedding"], dtype=np.float32).flatten()
         peringkat_kandidat = hitung_peringkat_kandidat_aktor(
@@ -334,40 +367,72 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
             kecualikan_file_npy=None,
             peta_centroid_pratinjau=peta_centroid_gallery,
         )
+        adalah_neg_satu_domain = (
+            sampel.get("tipe_data") == "orang_random_unknown_val"
+            and sampel.get("kelompok_domain_negatif") == "satu_domain"
+        )
+        if adalah_neg_satu_domain:
+            jumlah_probe_satu_domain_val += 1
         cache_peringkat_probe.append(
             {
                 "label_sebenarnya": sampel["label_sebenarnya"],
                 "peringkat_kandidat": peringkat_kandidat,
+                "jarak_unknown_terdekat": hitung_jarak_unknown_terdekat(
+                    vektor_uji,
+                    daftar_embedding_unknown_train,
+                ),
+                "adalah_neg_satu_domain": adalah_neg_satu_domain,
             }
         )
 
+    # Menentukan batas atas threshold ketat secara statistik dari jarak intra-kelas aktor (mean + 3*std)
+    # agar sampel negatif thumbnail yang terlalu mudah tidak menarik threshold menjadi terlalu longgar di kamera nyata
+    stat_intra = distribusi_jarak.get("statistik_jarak_intra_kelas", {})
+    rata_intra = float(stat_intra.get("rata_rata", 0.35))
+    std_intra = float(stat_intra.get("std", 0.08))
+    batas_atas_threshold_ketat = round(
+        min(0.65, max(0.45, rata_intra + (3.0 * std_intra))),
+        4,
+    )
+
     daftar_kelas_8x8 = list(DAFTAR_AKTOR_TARGET_RESMI) + ["Tidak Dikenali"]
 
-    def prediksi_probe_pada_ambang(ambang_uji: float) -> tuple[list[str], list[str]]:
+    def prediksi_probe_pada_ambang(ambang_uji: float) -> tuple[list[str], list[str], int]:
         asli_list: list[str] = []
         pred_list: list[str] = []
+        false_accept_satu_domain = 0
         for item_cache in cache_peringkat_probe:
             keputusan = evaluasi_keputusan_kandidat_aktor(
                 daftar_peringkat_aktor=item_cache["peringkat_kandidat"],
                 batas_ambang_jarak=float(ambang_uji),
                 selisih_margin_terdekat=float(selisih_margin_ambiguitas),
+                jarak_unknown_terdekat=item_cache["jarak_unknown_terdekat"],
+                selisih_margin_unknown=float(selisih_margin_unknown),
             )
             asli_list.append(item_cache["label_sebenarnya"])
-            pred_list.append(keputusan["actor"] if keputusan["status"] == "known" else "Tidak Dikenali")
-        return asli_list, pred_list
+            pred_label = keputusan["actor"] if keputusan["status"] == "known" else "Tidak Dikenali"
+            pred_list.append(pred_label)
+            if item_cache["adalah_neg_satu_domain"] and keputusan["status"] == "known":
+                false_accept_satu_domain += 1
+        return asli_list, pred_list, false_accept_satu_domain
 
     def evaluasi_satu_ambang(ambang_uji: float) -> dict:
-        label_asli_uji, label_prediksi_uji = prediksi_probe_pada_ambang(ambang_uji)
+        label_asli_uji, label_prediksi_uji, fa_satu_domain = prediksi_probe_pada_ambang(ambang_uji)
         metrik_uji = hitung_seluruh_metrik_evaluasi(
             label_asli_uji,
             label_prediksi_uji,
             label_unknown="Tidak Dikenali",
             daftar_kelas_target=daftar_kelas_8x8,
         )
-        # Skor keseimbangan pemilihan threshold: menyeimbangkan Macro-F1 aktor, Micro-F1 klaim positif, dan penolakan Unknown (1 - FAR)
+        far_satu_domain = (
+            round(fa_satu_domain / float(jumlah_probe_satu_domain_val), 4)
+            if jumlah_probe_satu_domain_val > 0
+            else 0.0
+        )
+        # Skor keseimbangan pemilihan threshold: mengutamakan F1-Score, Precision tinggi, dan penolakan Unknown
         skor_seimbang = round(
-            (0.45 * metrik_uji["macro_f1_aktor"])
-            + (0.30 * metrik_uji["f1_score"])
+            (0.45 * metrik_uji["f1_score"])
+            + (0.30 * metrik_uji["precision"])
             + (0.25 * metrik_uji["specificity_unknown"]),
             4,
         )
@@ -380,6 +445,8 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
             "macro_f1": metrik_uji["macro_f1"],
             "macro_f1_aktor": metrik_uji["macro_f1_aktor"],
             "far": metrik_uji["far"],
+            "far_satu_domain": far_satu_domain,
+            "false_accept_satu_domain": fa_satu_domain,
             "specificity_unknown": metrik_uji["specificity_unknown"],
             "frr_reject": metrik_uji["frr_reject"],
             "misidentification_rate": metrik_uji["misidentification_rate"],
@@ -410,24 +477,39 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     # Tahap 1 Sweep Kasar: menyapu seluruh rentang teoritis L2 [0.00 s/d 2.00] dengan interval 0.01 (201 titik)
     kandidat_threshold_kasar = [round(i * 0.01, 2) for i in range(201)]
     peta_hasil_threshold: dict[float, dict] = {}
-    terbaik_ketat: dict | None = None
-    terbaik_konservatif: dict | None = None
+    terbaik_ketat_penuh: dict | None = None
+    terbaik_ketat_aman: dict | None = None
+    terbaik_dalam_batas_intra: dict | None = None
     terbaik_seimbang: dict | None = None
+
+    def perbarui_kandidat_terbaik(baris_uji: dict):
+        nonlocal terbaik_ketat_penuh, terbaik_ketat_aman, terbaik_dalam_batas_intra, terbaik_seimbang
+        dalam_batas_ketat = baris_uji["batas_ambang_jarak"] <= batas_atas_threshold_ketat
+        aman_satu_domain = (
+            (baris_uji["false_accept_satu_domain"] == 0)
+            if jumlah_probe_satu_domain_val > 0
+            else True
+        )
+        if dalam_batas_ketat and aman_satu_domain and baris_uji["far"] <= 0.005:
+            if apakah_baris_lebih_baik(baris_uji, terbaik_ketat_penuh):
+                terbaik_ketat_penuh = baris_uji
+        if dalam_batas_ketat and baris_uji["far_satu_domain"] <= 0.02 and baris_uji["far"] <= 0.010:
+            if apakah_baris_lebih_baik(baris_uji, terbaik_ketat_aman):
+                terbaik_ketat_aman = baris_uji
+        if dalam_batas_ketat:
+            if apakah_baris_lebih_baik(baris_uji, terbaik_dalam_batas_intra):
+                terbaik_dalam_batas_intra = baris_uji
+        if apakah_baris_lebih_baik(baris_uji, terbaik_seimbang):
+            terbaik_seimbang = baris_uji
 
     for ambang_uji in kandidat_threshold_kasar:
         baris = evaluasi_satu_ambang(ambang_uji)
         peta_hasil_threshold[baris["batas_ambang_jarak"]] = baris
+        perbarui_kandidat_terbaik(baris)
 
-        if baris["far"] <= 0.010 and baris["recall"] >= 0.70:
-            if apakah_baris_lebih_baik(baris, terbaik_ketat):
-                terbaik_ketat = baris
-        if baris["far"] <= 0.025 and baris["recall"] >= 0.60:
-            if apakah_baris_lebih_baik(baris, terbaik_konservatif):
-                terbaik_konservatif = baris
-        if apakah_baris_lebih_baik(baris, terbaik_seimbang):
-            terbaik_seimbang = baris
-
-    jangkar_kasar = terbaik_ketat or terbaik_konservatif or terbaik_seimbang
+    # Memusatkan sweep halus pada operating point tanpa False Accept Unknown agar wajah non-aktor
+    # tidak pernah diprioritaskan sebagai artis hanya demi menaikkan recall aktor pada validasi.
+    jangkar_kasar = terbaik_ketat_penuh or terbaik_ketat_aman or terbaik_dalam_batas_intra or terbaik_seimbang
     pusat_halus = float(jangkar_kasar["batas_ambang_jarak"]) if jangkar_kasar else konfig.BATAS_AMBANG_JARAK_AWAL
 
     # Tahap 2 Sweep Halus: menyempitkan pencarian +-0.03 di sekitar wilayah terbaik dengan interval 0.002
@@ -441,24 +523,19 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
             continue
         baris_h = evaluasi_satu_ambang(ambang_halus)
         peta_hasil_threshold[baris_h["batas_ambang_jarak"]] = baris_h
-
-        if baris_h["far"] <= 0.010 and baris_h["recall"] >= 0.70:
-            if apakah_baris_lebih_baik(baris_h, terbaik_ketat):
-                terbaik_ketat = baris_h
-        if baris_h["far"] <= 0.025 and baris_h["recall"] >= 0.60:
-            if apakah_baris_lebih_baik(baris_h, terbaik_konservatif):
-                terbaik_konservatif = baris_h
-        if apakah_baris_lebih_baik(baris_h, terbaik_seimbang):
-            terbaik_seimbang = baris_h
+        perbarui_kandidat_terbaik(baris_h)
 
     tabel_uji_threshold = [peta_hasil_threshold[k] for k in sorted(peta_hasil_threshold.keys())]
-    baris_terpilih = terbaik_ketat or terbaik_konservatif or terbaik_seimbang
+    # Mengutamakan penolakan wajah non-aktor (False Accept Unknown = 0) untuk mencegah identitas artis palsu.
+    baris_terpilih = terbaik_ketat_penuh or terbaik_ketat_aman or terbaik_dalam_batas_intra or terbaik_seimbang
     threshold_optimal = (
         float(baris_terpilih["batas_ambang_jarak"]) if baris_terpilih else float(konfig.BATAS_AMBANG_JARAK_AWAL)
     )
 
-    # Menghitung prediksi akhir dan Confusion Matrix 8x8 pada Validation Probe menggunakan threshold_optimal
-    daftar_label_asli_final, daftar_label_prediksi_final = prediksi_probe_pada_ambang(threshold_optimal)
+    # Menghitung prediksi akhir dan Confusion Matrix menggunakan threshold_optimal
+    daftar_label_asli_final, daftar_label_prediksi_final, fa_satu_domain_final = prediksi_probe_pada_ambang(
+        threshold_optimal
+    )
     metrik_final = hitung_seluruh_metrik_evaluasi(
         daftar_label_asli_final,
         daftar_label_prediksi_final,
@@ -511,13 +588,22 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
             "bobot_topk": BOBOT_TOPK_MATCHER,
             "jumlah_topk": int(jumlah_topk),
             "selisih_margin_ambiguitas": float(selisih_margin_ambiguitas),
+            "selisih_margin_unknown": float(selisih_margin_unknown),
             "rentang_sweep_threshold": [0.0, 2.0],
             "interval_sweep_kasar": 0.01,
             "interval_sweep_halus": 0.002,
         },
+        "kebijakan_pemilihan_threshold": {
+            "operating_point_aktif": "far_nol_prioritas_penolakan_unknown",
+            "batas_atas_threshold_ketat_monitoring": batas_atas_threshold_ketat,
+            "threshold_ketat_fAR_nol": (
+                terbaik_ketat_penuh["batas_ambang_jarak"] if terbaik_ketat_penuh else None
+            ),
+        },
         "komposisi_data_evaluasi": {
             "jumlah_aktor_target": len(kamus_gallery_train),
             "total_foto_gallery_train": total_gallery_train,
+            "total_embedding_unknown_train": len(daftar_embedding_unknown_train),
             "total_probe_aktor_val": total_probe_aktor_val,
             "total_probe_random_val": total_probe_random_val,
             "total_seluruh_probe_val": len(daftar_probe_val),
@@ -535,24 +621,26 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     path_json_laporan = konfig.FOLDER_HASIL_EVALUASI_METRIK / "laporan_evaluasi_matrix_dan_f1.json"
     path_json_laporan.write_text(json.dumps(laporan_evaluasi_lengkap, indent=2), encoding="utf-8")
 
-    print(f"[OK] Jenis Evaluasi                         : {laporan_evaluasi_lengkap['jenis_evaluasi']}")
-    print(f"[OK] Batas Ambang Jarak Optimal (Threshold) : {threshold_optimal:.4f}")
-    print(f"[OK] Macro-F1 (8 Kelas) / Macro-F1 (7 Aktor): {metrik_final['macro_f1'] * 100:.2f}% / {metrik_final['macro_f1_aktor'] * 100:.2f}%")
-    print(f"[OK] Micro Open-Set Precision / Recall / F1 : {metrik_final['precision'] * 100:.2f}% / {metrik_final['recall'] * 100:.2f}% / {metrik_final['f1_score'] * 100:.2f}%")
-    print(f"[OK] FAR (False Accept Rate Unknown)        : {metrik_final['far'] * 100:.2f}% (Specificity/TNR = {metrik_final['specificity_unknown'] * 100:.2f}%)")
+    print(f"[OK] Batas Ambang Jarak Optimal (Threshold) : {threshold_optimal:.4f} (Batas atas ketat intra = {batas_atas_threshold_ketat:.4f})")
     print(
-        f"[OK] FRR-Reject / Misid Rate / Failure Rate : {metrik_final['frr_reject'] * 100:.2f}% / "
-        f"{metrik_final['misidentification_rate'] * 100:.2f}% / {metrik_final['identification_failure_rate'] * 100:.2f}%"
+        f"[OK] Jarak Euclidean Intra vs Inter Kelas   : "
+        f"Intra={rata_intra:.4f} (±{std_intra:.4f}) | Inter={distribusi_jarak['statistik_jarak_inter_kelas']['rata_rata']:.4f}"
     )
-    print(f"[OK] Overall Accuracy                       : {metrik_final['accuracy'] * 100:.2f}%")
-    print(f"[OK] Dimensi Efektif 95% (SVD Gallery Train): {kesehatan_dimensi['dimensi_efektif_95_persen']} dimensi (Top-3 var = {kesehatan_dimensi['rasio_variansi_top3'] * 100:.1f}%)")
+    print(f"[OK] Accuracy                               : {metrik_final['accuracy'] * 100:.2f}%")
+    print(f"[OK] Precision                              : {metrik_final['precision'] * 100:.2f}%")
+    print(f"[OK] Recall                                 : {metrik_final['recall'] * 100:.2f}%")
+    print(f"[OK] F1-Score                               : {metrik_final['f1_score'] * 100:.2f}%")
     print(
-        f"[OK] Rincian Komponen Open-Set              : "
+        f"[OK] Penolakan Wajah Asing (Unknown)        : {metrik_final['specificity_unknown'] * 100:.2f}% "
+        f"(Lolos umum={metrik_final['false_accept_unknown']}/{total_probe_random_val}"
+        + (f", Lolos satu-domain={fa_satu_domain_final}/{jumlah_probe_satu_domain_val})" if jumlah_probe_satu_domain_val > 0 else ")")
+    )
+    print(
+        f"[OK] Komponen Confusion Matrix              : "
         f"TP={metrik_final['true_positives']}, TN={metrik_final['true_negatives']}, "
-        f"FP={metrik_final['false_positives']} (FalseAccept={metrik_final['false_accept_unknown']}, Misid={metrik_final['misidentified_actor']}), "
-        f"FN={metrik_final['false_negatives']} (FalseReject={metrik_final['false_reject_actor']}, Misid={metrik_final['misidentified_actor']})"
+        f"FP={metrik_final['false_positives']}, FN={metrik_final['false_negatives']}"
     )
-    print(f"[OK] Gambar Confusion Matrix 8x8 disimpan   : {path_gambar_cm}")
+    print(f"[OK] Gambar Confusion Matrix disimpan ke    : {path_gambar_cm}")
     print(f"[OK] Laporan JSON evaluasi disimpan ke      : {path_json_laporan}")
 
     return laporan_evaluasi_lengkap

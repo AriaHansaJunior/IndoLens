@@ -651,6 +651,14 @@ def ekstrak_dan_preprocess_wajah_dataset(
         )
 
         nama_random = f"random_{indeks_random:04d}_{path_random.stem}"
+        tinggi_sumber_rand, lebar_sumber_rand = int(gambar_random_bgr.shape[0]), int(gambar_random_bgr.shape[1])
+        berada_di_subfolder = path_random.parent.resolve() != konfig.FOLDER_WAJAH_ORANG_RANDOM.resolve()
+        # Menandai foto dari subfolder (misal negatif_lokal/webcam) atau resolusi >150px sebagai negatif satu-domain
+        kelompok_domain_negatif = (
+            "satu_domain"
+            if (berada_di_subfolder or max(lebar_sumber_rand, tinggi_sumber_rand) > 150)
+            else "umum"
+        )
         kandidat_random_lolos.append(
             {
                 "id_sampel": nama_random,
@@ -658,28 +666,56 @@ def ekstrak_dan_preprocess_wajah_dataset(
                 "path_random": path_random,
                 "bbox_random": bbox_random,
                 "conf_random": conf_random,
+                "ukuran_gambar_sumber": [lebar_sumber_rand, tinggi_sumber_rand],
+                "kelompok_domain_negatif": kelompok_domain_negatif,
                 "wajah_random_160x160": wajah_random_160x160,
             }
         )
 
-    daftar_kunci_random = [item["hash_md5"] for item in kandidat_random_lolos]
-    peta_split_random = tetapkan_split_train_val_persisten(
-        daftar_kunci_random,
-        peta_split_lama=peta_split_random_lama,
-        rasio_train=konfig.RASIO_SPLIT_TRAIN_FACENET,
-        seed_acak=konfig.NILAI_SEED_ACAK,
-    )
+    # Membagi split train (80%) dan val (20%) secara terstratifikasi antara negatif satu-domain dan negatif umum
+    kunci_random_satu_domain = [
+        item["hash_md5"] for item in kandidat_random_lolos if item["kelompok_domain_negatif"] == "satu_domain"
+    ]
+    kunci_random_umum = [
+        item["hash_md5"] for item in kandidat_random_lolos if item["kelompok_domain_negatif"] != "satu_domain"
+    ]
+    peta_split_random = {}
+    if kunci_random_satu_domain:
+        peta_split_random.update(
+            tetapkan_split_train_val_persisten(
+                kunci_random_satu_domain,
+                peta_split_lama=peta_split_random_lama,
+                rasio_train=konfig.RASIO_SPLIT_TRAIN_FACENET,
+                seed_acak=konfig.NILAI_SEED_ACAK + 17,
+            )
+        )
+    if kunci_random_umum:
+        peta_split_random.update(
+            tetapkan_split_train_val_persisten(
+                kunci_random_umum,
+                peta_split_lama=peta_split_random_lama,
+                rasio_train=konfig.RASIO_SPLIT_TRAIN_FACENET,
+                seed_acak=konfig.NILAI_SEED_ACAK,
+            )
+        )
 
     total_random_train = 0
     total_random_val = 0
+    total_random_satu_domain_train = 0
+    total_random_satu_domain_val = 0
     for item_rand in kandidat_random_lolos:
         nama_random = item_rand["id_sampel"]
         id_orang_random = f"tunggal_{nama_random}"
         split_rand = peta_split_random.get(item_rand["hash_md5"], "train")
+        kelompok_dom = item_rand["kelompok_domain_negatif"]
         if split_rand == "train":
             total_random_train += 1
+            if kelompok_dom == "satu_domain":
+                total_random_satu_domain_train += 1
         else:
             total_random_val += 1
+            if kelompok_dom == "satu_domain":
+                total_random_satu_domain_val += 1
 
         bbox_random = item_rand["bbox_random"]
         path_jpg_rand = folder_output_random / "previews" / f"{nama_random}.jpg"
@@ -695,6 +731,8 @@ def ekstrak_dan_preprocess_wajah_dataset(
                 "id_sampel": nama_random,
                 "id_orang": id_orang_random,
                 "split": split_rand,
+                "kelompok_domain_negatif": kelompok_dom,
+                "ukuran_gambar_sumber": item_rand["ukuran_gambar_sumber"],
                 "hash_md5": item_rand["hash_md5"],
                 "status_validasi_identitas": "belum_tervalidasi",
                 "boleh_positive_pair_triplet": False,
@@ -738,6 +776,8 @@ def ekstrak_dan_preprocess_wajah_dataset(
         "total_sampel_orang_random": len(daftar_sampel_orang_random),
         "total_sampel_orang_random_train": total_random_train,
         "total_sampel_orang_random_val": total_random_val,
+        "total_sampel_random_satu_domain_train": total_random_satu_domain_train,
+        "total_sampel_random_satu_domain_val": total_random_satu_domain_val,
         "aktor": manifest_aktor_terproses,
         "orang_random": daftar_sampel_orang_random,
     }
@@ -764,7 +804,9 @@ def ekstrak_dan_preprocess_wajah_dataset(
     print(f"[OK] Variasi augmentasi aktor (Train) : {total_crop_aktor_augmentasi} tensor (Val augmentasi = 0)")
     print(
         f"[OK] Sampel wajah orang random        : {len(daftar_sampel_orang_random)} dari {total_foto_random_sumber} foto "
-        f"(Train={total_random_train}, Val={total_random_val}, duplikat_md5={total_duplikat_md5_random})"
+        f"(Train={total_random_train}, Val={total_random_val} | "
+        f"Satu-Domain: Train={total_random_satu_domain_train}, Val={total_random_satu_domain_val} | "
+        f"duplikat_md5={total_duplikat_md5_random})"
     )
     print(f"[OK] Manifest disimpan ke             : {path_manifest_utama}")
 
