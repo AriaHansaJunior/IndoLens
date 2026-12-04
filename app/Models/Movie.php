@@ -19,7 +19,6 @@ class Movie extends Model
         'genre',
         'poster',
         'synopsis',
-        'description',
     ];
 
     /**

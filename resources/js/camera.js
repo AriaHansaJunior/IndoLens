@@ -1067,6 +1067,12 @@ const CameraCapture = {
                 : (face.rejection_reason === 'face_too_small' ? 'Too Small (<48px)' : '-');
             const actorUuid = face.db_record ? face.db_record.uuid : null;
             const charName = face.db_record ? face.db_record.current_character_name : null;
+            let rejectDiag = '';
+            if (!isKnown && face.rejection_reason) {
+                const thrPart = typeof face.threshold === 'number' ? ` (thr ${face.threshold.toFixed(3)})` : '';
+                const candPart = face.candidate_actor ? `${face.candidate_actor} · ` : '';
+                rejectDiag = `${candPart}${face.rejection_reason}${thrPart}`;
+            }
 
             html += `
                 <div class="detected-face-card ${isKnown ? 'is-known' : 'is-unknown'}">
@@ -1079,6 +1085,7 @@ const CameraCapture = {
                     <div class="face-card-body">
                         <strong class="face-name">${this.escapeHtml(actorName)}</strong>
                         ${charName ? `<span class="face-role">Role: ${this.escapeHtml(charName)}</span>` : ''}
+                        ${rejectDiag ? `<span class="face-role">${this.escapeHtml(rejectDiag)}</span>` : ''}
                     </div>
                     ${actorUuid ? `
                         <a href="/actors/${actorUuid}" class="face-card-link">

@@ -314,35 +314,77 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertIsNotNone(hasil_ambigu["second_score"])
         self.assertLess(hasil_ambigu["margin_diff"], 0.04)
 
-        hasil_unknown_lebih_dekat = evaluasi_keputusan_kandidat_aktor(
-            daftar_peringkat_aktor=[
-                {
-                    "slug": "bayu_eko_moektito",
-                    "full_name": "Bayu Eko Moektito",
-                    "match_score": 0.32,
-                }
-            ],
-            batas_ambang_jarak=0.85,
-            jarak_unknown_terdekat=0.30,
-            selisih_margin_unknown=0.05,
-        )
-        self.assertEqual(hasil_unknown_lebih_dekat["status"], "unknown")
-        self.assertEqual(hasil_unknown_lebih_dekat["rejection_reason"], "unknown_closer")
-        self.assertAlmostEqual(hasil_unknown_lebih_dekat["unknown_distance"], 0.30, places=4)
+        # Memastikan gallery unknown luar-scope telah dihapus dari recognition/embedding_matcher.py
+        import recognition.embedding_matcher as modul_matcher_resmi
+        for nama_unknown_dihapus in (
+            "muat_database_embedding_unknown",
+            "hitung_jarak_unknown_terdekat",
+            "SELISIH_MARGIN_UNKNOWN_DEFAULT",
+        ):
+            self.assertFalse(hasattr(modul_matcher_resmi, nama_unknown_dihapus))
 
-        hasil_known_lebih_dekat = evaluasi_keputusan_kandidat_aktor(
-            daftar_peringkat_aktor=[
-                {
-                    "slug": "bayu_eko_moektito",
-                    "full_name": "Bayu Eko Moektito",
-                    "match_score": 0.32,
-                }
-            ],
-            batas_ambang_jarak=0.85,
-            jarak_unknown_terdekat=0.55,
-            selisih_margin_unknown=0.05,
+        # Memastikan kalibrasi threshold Tahap 04 tahan terhadap 1 outlier Unknown tunggal (tidak membanting threshold ke 0.144)
+        import importlib.util
+        folder_tahap2_t4 = FOLDER_TRAINING / "02_training_dataset_wajah_aktor"
+        if str(folder_tahap2_t4) not in sys.path:
+            sys.path.insert(0, str(folder_tahap2_t4))
+        spec_t4 = importlib.util.spec_from_file_location(
+            "tahap_04_uji",
+            folder_tahap2_t4 / "tahap_04_evaluasi_euclidean_dan_f1.py",
         )
-        self.assertEqual(hasil_known_lebih_dekat["status"], "known")
+        modul_t4 = importlib.util.module_from_spec(spec_t4)
+        spec_t4.loader.exec_module(modul_t4)
+
+        tabel_simulasi_outlier = [
+            {
+                "batas_ambang_jarak": 0.144,
+                "recall": 0.069,
+                "f1_score": 0.129,
+                "macro_f1_aktor": 0.071,
+                "far": 0.0,
+                "false_accept_unknown": 0,
+                "specificity_unknown": 1.0,
+                "skor_seimbang": 0.376,
+            },
+            {
+                "batas_ambang_jarak": 0.38,
+                "recall": 0.724,
+                "f1_score": 0.808,
+                "macro_f1_aktor": 0.780,
+                "far": round(1 / 26, 4),
+                "false_accept_unknown": 1,
+                "specificity_unknown": round(25 / 26, 4),
+                "skor_seimbang": 0.847,
+            },
+            {
+                "batas_ambang_jarak": 0.60,
+                "recall": 0.880,
+                "f1_score": 0.700,
+                "macro_f1_aktor": 0.680,
+                "far": round(8 / 26, 4),
+                "false_accept_unknown": 8,
+                "specificity_unknown": round(18 / 26, 4),
+                "skor_seimbang": 0.693,
+            },
+        ]
+        baris_opt, info_kebijakan = modul_t4.pilih_threshold_optimal_tahan_outlier(
+            tabel_simulasi_outlier,
+            batas_atas_threshold_validasi=0.55,
+            jumlah_probe_unknown_val=26,
+        )
+        self.assertIsNotNone(baris_opt)
+        self.assertAlmostEqual(baris_opt["batas_ambang_jarak"], 0.38, places=4)
+        self.assertEqual(info_kebijakan["operating_point_aktif"], "tier_1_ketat_tahan_outlier")
+
+        # Memastikan rangkum_distribusi_skor_validasi menjaga batas atas aman 0.03 di bawah p10 Unknown
+        ringkasan_val_uji = modul_t4.rangkum_distribusi_skor_validasi(
+            [0.35, 0.45, 0.55, 0.65, 0.72, 0.90],
+            [0.74, 0.79, 0.85, 0.95, 1.02, 1.10, 1.15, 1.20],
+        )
+        self.assertLessEqual(
+            ringkasan_val_uji["batas_atas_threshold_validasi"],
+            ringkasan_val_uji["skor_probe_unknown_val"]["p10"] - 0.029,
+        )
 
         # Memastikan evaluasi biner dasar (tanpa salah tebak antar-aktor)
         label_asli = ["Bayu Eko Moektito", "Bayu Eko Moektito", "Tidak Dikenali", "Tidak Dikenali"]
@@ -441,12 +483,13 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertTrue(modul_t1.apakah_duplikat_visual(sidik_mirip, [sidik_1]))
         self.assertFalse(modul_t1.apakah_duplikat_visual(sidik_beda, [sidik_1]))
 
-        # Memastikan fungsi Chimera, LapisanKlasifikasiCosine, loss_dekorasi, loss_uniformitas, dan augmentasi_realtime telah dihapus
+        # Memastikan fungsi Chimera, LapisanKlasifikasiCosine, loss_dekorasi, loss_uniformitas, loss_kekompakan, dan augmentasi_realtime lama telah dihapus
         for nama_dihapus in [
             "buat_negatif_kacamata_dan_struktur_sintetis",
             "LapisanKlasifikasiCosine",
             "hitung_penalti_dekorasi_dimensi",
             "hitung_loss_uniformitas_hypersphere",
+            "hitung_loss_kekompakan_aktor",
             "augmentasi_tensor_wajah_realtime",
         ]:
             self.assertFalse(hasattr(modul_t2, nama_dihapus))
@@ -537,6 +580,77 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss_total).item())
         self.assertEqual(stat_dua["jumlah_triplet_aktor"], 12)
         self.assertEqual(stat_dua["jumlah_triplet_random"], 12)
+        self.assertEqual(stat_dua["jumlah_triplet_identitas_random"], 0)
+
+        # Memastikan augmentasi stokastik on-the-fly RGB valid dan mode multi-view random (2 view/orang) menambang triplet identitas non-aktor
+        citra_aug_uji = modul_t2.terapkan_augmentasi_stokastik_rgb_sebelum_normalisasi(
+            gambar_satu,
+            random.Random(123),
+        )
+        self.assertEqual(citra_aug_uji.shape, (160, 160, 3))
+        self.assertEqual(citra_aug_uji.dtype, np.uint8)
+
+        antrean_mv = modul_t2.AntreanShuffleBatchPK(peta_tr, rand_tr)
+        batch_mv_t, batch_mv_l, _ = modul_t2.bentuk_satu_batch_pk_dan_random(
+            peta_sampel_aktor=peta_tr,
+            daftar_slug_terurut=["bayu_eko_moektito", "tutus_thomson"],
+            daftar_random=rand_tr,
+            jumlah_foto_per_aktor=3,
+            jumlah_individu_random=3,
+            generator_acak=random.Random(99),
+            antrean_shuffle=antrean_mv,
+            jumlah_view_per_random=2,
+            aktifkan_augmentasi_online=True,
+        )
+        # 2 aktor * 3 foto + 3 orang random * 2 view = 12 sampel
+        self.assertEqual(tuple(batch_mv_t.shape), (12, 3, 160, 160))
+        vektor_mv = torch.nn.functional.normalize(torch.randn(12, 512, requires_grad=True), p=2, dim=1)
+        l_akt_mv, l_rnd_mv, stat_mv = modul_t2.tambang_triplet_online_dua_jalur(
+            vektor_mv,
+            batch_mv_l,
+            fn_loss_aktor,
+            fn_loss_rand,
+            batas_margin_aktor=0.38,
+            batas_margin_random=0.50,
+            batas_margin_identitas_random=0.35,
+        )
+        self.assertEqual(stat_mv["jumlah_triplet_identitas_random"], 6)
+        loss_anti_kolaps_mv = modul_t2.hitung_regularisasi_anti_kolaps_dimensi(
+            vektor_mv,
+            target_dimensi_efektif=32.0,
+        )
+        loss_gabungan_mv = (
+            l_akt_mv
+            + (0.90 * l_rnd_mv)
+            + (1.20 * stat_mv["loss_identitas_random_tensor"])
+            + (2.00 * loss_anti_kolaps_mv)
+        )
+        loss_gabungan_mv.backward()
+        self.assertTrue(torch.isfinite(loss_gabungan_mv).item())
+
+        # Memastikan augmentasi kacamata sintetis mengubah area mata secara valid (uint8 160x160x3)
+        citra_polos = np.full((160, 160, 3), 180, dtype=np.uint8)
+        citra_berkacamata = modul_t2.terapkan_kacamata_sintetis_pada_rgb(
+            citra_polos,
+            random.Random(7),
+            peluang=1.0,
+        )
+        self.assertEqual(citra_berkacamata.shape, (160, 160, 3))
+        self.assertEqual(citra_berkacamata.dtype, np.uint8)
+        self.assertGreater(float(np.abs(citra_berkacamata.astype(np.int16) - citra_polos.astype(np.int16)).mean()), 0.2)
+
+        # Memastikan regularisasi anti-kolaps aktif pada embedding kolaps (rank-2) dan nol pada embedding tersebar
+        vektor_kolaps = torch.zeros(40, 512)
+        sudut_k = torch.linspace(0.0, 2.0 * 3.14159, 40)
+        vektor_kolaps[:, 0] = torch.cos(sudut_k)
+        vektor_kolaps[:, 1] = torch.sin(sudut_k)
+        loss_kolaps = modul_t2.hitung_regularisasi_anti_kolaps_dimensi(vektor_kolaps, target_dimensi_efektif=32.0)
+        self.assertGreater(float(loss_kolaps.item()), 0.40)
+
+        torch.manual_seed(123)
+        vektor_tersebar = torch.nn.functional.normalize(torch.randn(64, 512), p=2, dim=1)
+        loss_tersebar = modul_t2.hitung_regularisasi_anti_kolaps_dimensi(vektor_tersebar, target_dimensi_efektif=32.0)
+        self.assertLess(float(loss_tersebar.item()), 0.01)
 
     def test_07_allowlist_7_aktor_target_dan_penolakan_identitas_lama(self):
         """Memastikan sistem aktif hanya menerima 7 aktor target resmi dan menolak alias maupun aktor non-target lama."""
@@ -896,6 +1010,15 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertIn("face.facenet_status === 'face_too_small'", teks_camera_js)
         self.assertIn("face.facenet_status === 'skipped_invalid_crop'", teks_camera_js)
         self.assertIn("this.resolveKnownActors(this.latestDetections).then", teks_camera_js)
+        self.assertIn("face.rejection_reason", teks_camera_js)
+        self.assertIn("face.candidate_actor", teks_camera_js)
+
+        # Memastikan endpoint /health tidak memiliki NameError sisa atribut unknown
+        with patch.object(yolo_service, "pastikan_model_hasil_training_siap", return_value=(False, "Uji health")):
+            res_health = yolo_service.periksa_kesehatan_service()
+        self.assertIn("distance_threshold", res_health)
+        self.assertNotIn("unknown_embeddings_loaded", res_health)
+        self.assertNotIn("unknown_margin", res_health)
 
 
 if __name__ == "__main__":

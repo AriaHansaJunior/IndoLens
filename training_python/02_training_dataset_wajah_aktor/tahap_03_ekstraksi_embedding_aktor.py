@@ -84,7 +84,7 @@ def buat_database_embedding_referensi(
     preprocessing_sig = str(manifest_crop.get("preprocessing_signature") or PREPROCESSING_SIGNATURE_AKTIF)
 
     # Mengambil pembagian image_id train dan val yang sama persis dengan Tahap 01 & Tahap 02 (tanpa membagi ulang)
-    peta_train_aktor, peta_val_aktor, peta_random_train, peta_random_val = pisahkan_tensor_aktor_train_dan_val(manifest_crop)
+    peta_train_aktor, peta_val_aktor, _, _ = pisahkan_tensor_aktor_train_dan_val(manifest_crop)
 
     print("=" * 78)
     print(f"  TAHAP 03: EKSTRAKSI DATABASE EMBEDDING REFERENSI {dimensi_aktif}-D (FACENET)")
@@ -111,8 +111,6 @@ def buat_database_embedding_referensi(
     total_vektor_tersimpan = 0
     total_vektor_train = 0
     total_vektor_val = 0
-    total_embedding_unknown_train = 0
-    total_embedding_unknown_val = 0
     daftar_peringatan_outlier: list[str] = []
 
     for slug_aktor, info_aktor in sorted(manifest_crop.get("aktor", {}).items()):
@@ -190,55 +188,8 @@ def buat_database_embedding_referensi(
                 "camp_files": [],
             }
 
-    folder_embedding_unknown = konfig.FOLDER_EMBEDDING_PRODUKSI / "unknown"
-    folder_embedding_unknown.mkdir(parents=True, exist_ok=True)
-    path_random_train = {
-        str(Path(path_tensor).resolve())
-        for daftar_path in peta_random_train.values()
-        for path_tensor in daftar_path
-    }
-    path_random_val = {
-        str(Path(path_tensor).resolve())
-        for daftar_path in peta_random_val.values()
-        for path_tensor in daftar_path
-    }
-    daftar_file_unknown_train: list[str] = []
-    daftar_file_unknown_val: list[str] = []
-
-    for indeks_random, item_random in enumerate(manifest_crop.get("orang_random", []), start=1):
-        nilai_path_tensor_random = item_random.get("path_tensor_npy")
-        if not nilai_path_tensor_random:
-            continue
-        path_tensor_random = Path(nilai_path_tensor_random)
-        if not path_tensor_random.exists():
-            continue
-        path_random_resolved = str(path_tensor_random.resolve())
-        split_random = item_random.get("split")
-        if split_random not in {"train", "val"}:
-            split_random = "val" if path_random_resolved in path_random_val and path_random_resolved not in path_random_train else "train"
-
-        tensor_random = np.load(str(path_tensor_random)).astype(np.float32)
-        vektor_unknown = ekstrak_embedding_wajah_tahan_tolehan(
-            tensor_random,
-            model_facenet_aktif=model_facenet,
-            sudah_ternormalisasi=True,
-        )
-        nama_file_unknown = f"unknown_{split_random}_{indeks_random:04d}.npy"
-        simpan_vektor_embedding_ke_npy(vektor_unknown, folder_embedding_unknown / nama_file_unknown)
-        if split_random == "val":
-            daftar_file_unknown_val.append(nama_file_unknown)
-            total_embedding_unknown_val += 1
-        else:
-            daftar_file_unknown_train.append(nama_file_unknown)
-            total_embedding_unknown_train += 1
-
     isi_manifest_produksi = {
         "actors": peta_manifest_produksi,
-        "unknown": {
-            "files": sorted(daftar_file_unknown_train + daftar_file_unknown_val),
-            "train_files": sorted(daftar_file_unknown_train),
-            "val_files": sorted(daftar_file_unknown_val),
-        },
         "embedding_dim": dimensi_aktif,
         "arsitektur": meta_model["arsitektur"],
         "checkpoint_version": meta_model["checkpoint_version"],
@@ -249,9 +200,6 @@ def buat_database_embedding_referensi(
         "total_embeddings": total_vektor_tersimpan,
         "total_train_embeddings": total_vektor_train,
         "total_val_embeddings": total_vektor_val,
-        "total_unknown_embeddings": total_embedding_unknown_train + total_embedding_unknown_val,
-        "total_unknown_train_embeddings": total_embedding_unknown_train,
-        "total_unknown_val_embeddings": total_embedding_unknown_val,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI.write_text(
@@ -273,8 +221,6 @@ def buat_database_embedding_referensi(
         "total_vektor_embedding_512d": total_vektor_tersimpan,
         "total_vektor_train": total_vektor_train,
         "total_vektor_val": total_vektor_val,
-        "total_embedding_unknown_train": total_embedding_unknown_train,
-        "total_embedding_unknown_val": total_embedding_unknown_val,
         "path_folder_embedding": str(konfig.FOLDER_EMBEDDING_PRODUKSI),
         "path_manifest_json": str(konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI),
         "service_reload_aktif": berhasil_reload,
@@ -286,10 +232,6 @@ def buat_database_embedding_referensi(
     print(
         f"[OK] Total file .npy disimpan       : {total_vektor_tersimpan} file "
         f"(Train Gallery = {total_vektor_train}, Val Probe = {total_vektor_val})"
-    )
-    print(
-        f"[OK] Gallery Unknown disimpan        : {total_embedding_unknown_train + total_embedding_unknown_val} file "
-        f"(Train = {total_embedding_unknown_train}, Val = {total_embedding_unknown_val})"
     )
     print(f"[OK] File manifest.json ditulis ke  : {konfig.FILE_MANIFEST_EMBEDDING_PRODUKSI}")
     print(f"[*] Status sinkronisasi runtime     : {pesan_reload}")

@@ -32,7 +32,6 @@ BOBOT_CENTROID_MATCHER = 0.35
 BOBOT_TOPK_MATCHER = 0.65
 JUMLAH_TOPK_MATCHER = 3
 SELISIH_MARGIN_AMBIGUITAS_DEFAULT = 0.04
-SELISIH_MARGIN_UNKNOWN_DEFAULT = 0.05
 
 
 def muat_embedding_satu_aktor(
@@ -143,57 +142,6 @@ def muat_semua_database_embedding_aktor(
                 kamus_semua_embedding[slug_aktor] = koleksi_embedding_aktor
 
     return kamus_semua_embedding
-
-
-def muat_database_embedding_unknown(
-    folder_dasar_embedding: str | Path = EMBEDDING_PATH,
-    subset_split: str | None = None,
-) -> list[np.ndarray]:
-    """Membaca embedding wajah Unknown hasil Tahap 03 sebagai gallery penolak open-set runtime."""
-    path_dasar = Path(folder_dasar_embedding)
-    path_manifest = path_dasar / "manifest.json"
-    if not path_manifest.exists():
-        return []
-
-    try:
-        isi_manifest = json.loads(path_manifest.read_text(encoding="utf-8"))
-        meta_unknown = isi_manifest.get("unknown", {})
-        dimensi_manifest = int(isi_manifest.get("embedding_dim", DIMENSI_EMBEDDING_FACENET))
-    except Exception:
-        return []
-
-    if not isinstance(meta_unknown, dict):
-        return []
-    if subset_split == "train":
-        nama_file_aktif = meta_unknown.get("train_files", [])
-    elif subset_split == "val":
-        nama_file_aktif = meta_unknown.get("val_files", [])
-    else:
-        nama_file_aktif = meta_unknown.get("files", [])
-
-    daftar_embedding: list[np.ndarray] = []
-    for nama_file in nama_file_aktif if isinstance(nama_file_aktif, list) else []:
-        try:
-            vektor = np.load(str(path_dasar / "unknown" / str(nama_file))).astype(np.float32).flatten()
-            if len(vektor) == dimensi_manifest and np.isfinite(vektor).all():
-                daftar_embedding.append(vektor)
-        except Exception:
-            continue
-    return daftar_embedding
-
-
-def hitung_jarak_unknown_terdekat(
-    vektor_wajah_input: np.ndarray,
-    daftar_embedding_unknown: list[np.ndarray] | None,
-) -> float | None:
-    """Menghitung jarak Euclidean minimum dari wajah input ke seluruh gallery Unknown."""
-    if not daftar_embedding_unknown:
-        return None
-    vektor_input = np.asarray(vektor_wajah_input, dtype=np.float32).flatten()
-    matriks_unknown = np.asarray(daftar_embedding_unknown, dtype=np.float32)
-    if matriks_unknown.ndim != 2 or matriks_unknown.shape[1] != len(vektor_input):
-        return None
-    return float(np.min(np.linalg.norm(matriks_unknown - vektor_input[None, :], axis=1)))
 
 
 def validasi_sinkronisasi_manifest_dan_model(
@@ -425,8 +373,6 @@ def evaluasi_keputusan_kandidat_aktor(
     daftar_peringkat_aktor: list[dict],
     batas_ambang_jarak: float = BATAS_AMBANG_JARAK_EUCLIDEAN,
     selisih_margin_terdekat: float = SELISIH_MARGIN_AMBIGUITAS_DEFAULT,
-    jarak_unknown_terdekat: float | None = None,
-    selisih_margin_unknown: float = SELISIH_MARGIN_UNKNOWN_DEFAULT,
 ) -> dict:
     """
     Mengevaluasi kandidat aktor peringkat pertama dan kedua terhadap batas_ambang_jarak dan selisih_margin_terdekat
@@ -468,14 +414,7 @@ def evaluasi_keputusan_kandidat_aktor(
             lolos_ambang = False
             alasan_penolakan = "ambiguous_margin"
 
-    margin_unknown = None
-    if jarak_unknown_terdekat is not None and np.isfinite(jarak_unknown_terdekat):
-        margin_unknown = float(jarak_unknown_terdekat) - skor_1
-        if lolos_ambang and margin_unknown < float(selisih_margin_unknown):
-            lolos_ambang = False
-            alasan_penolakan = "unknown_closer"
-
-    hasil_keputusan = klasifikasikan_hasil_pencocokan_wajah(
+    return klasifikasikan_hasil_pencocokan_wajah(
         nama_aktor_terdekat=nama_1,
         jarak_euclidean_minimum=skor_1,
         memenuhi_batas_ambang=lolos_ambang,
@@ -485,11 +424,6 @@ def evaluasi_keputusan_kandidat_aktor(
         selisih_margin=selisih_aktual,
         alasan_penolakan=alasan_penolakan,
     )
-    hasil_keputusan["unknown_distance"] = (
-        round(float(jarak_unknown_terdekat), 4) if jarak_unknown_terdekat is not None else None
-    )
-    hasil_keputusan["unknown_margin"] = round(margin_unknown, 4) if margin_unknown is not None else None
-    return hasil_keputusan
 
 
 def cari_kecocokan_aktor_terdekat(
@@ -499,8 +433,6 @@ def cari_kecocokan_aktor_terdekat(
     kecualikan_file_npy: set[str] | None = None,
     selisih_margin_terdekat: float = SELISIH_MARGIN_AMBIGUITAS_DEFAULT,
     jumlah_topk: int = JUMLAH_TOPK_MATCHER,
-    daftar_embedding_unknown: list[np.ndarray] | None = None,
-    selisih_margin_unknown: float = SELISIH_MARGIN_UNKNOWN_DEFAULT,
 ) -> dict:
     """
     Mencari aktor dengan skor jarak gabungan (0.35 * centroid + 0.65 * Top-3) paling minimum,
@@ -522,16 +454,10 @@ def cari_kecocokan_aktor_terdekat(
         jumlah_topk=jumlah_topk,
         kecualikan_file_npy=kecualikan_file_npy,
     )
-    jarak_unknown_terdekat = hitung_jarak_unknown_terdekat(
-        vektor_wajah_input,
-        daftar_embedding_unknown,
-    )
     return evaluasi_keputusan_kandidat_aktor(
         daftar_peringkat_aktor=daftar_peringkat,
         batas_ambang_jarak=batas_ambang_jarak,
         selisih_margin_terdekat=selisih_margin_terdekat,
-        jarak_unknown_terdekat=jarak_unknown_terdekat,
-        selisih_margin_unknown=selisih_margin_unknown,
     )
 
 
