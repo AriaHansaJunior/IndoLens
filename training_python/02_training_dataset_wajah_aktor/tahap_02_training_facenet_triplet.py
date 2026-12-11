@@ -838,6 +838,25 @@ class AntreanShuffleBatchPK:
         self.antrean_kunci_random_prioritas: list[str] = []
         self.antrean_kunci_random_umum: list[str] = []
 
+    def perbarui_kunci_random_prioritas(
+        self,
+        kunci_baru: set[str] | list[str],
+        rasio_prioritas: float | None = None,
+    ):
+        """
+        Memperbarui daftar kunci sampel orang_random prioritas (hard negative khusus subset train)
+        secara dinamis antar-epoch. Hanya menerima kunci yang terdaftar di peta_orang_random (train-only).
+        """
+        set_prio_valid = {k for k in (kunci_baru or []) if k in self.peta_orang_random}
+        self.kunci_random_prioritas = sorted(set_prio_valid)
+        self.kunci_random_umum = sorted(
+            [k for k in self.peta_orang_random.keys() if k not in set_prio_valid]
+        )
+        if rasio_prioritas is not None:
+            self.rasio_random_prioritas = float(rasio_prioritas)
+        self.antrean_kunci_random_prioritas.clear()
+        self.antrean_kunci_random_umum.clear()
+
     def ambil_k_kunci_unik_aktor(
         self,
         slug_aktor: str,
@@ -1125,6 +1144,50 @@ def _ekstrak_daftar_embedding_bersih(
     return hasil
 
 
+def pilih_kunci_hard_negative_train_saja(
+    model_facenet: JaringanFaceNet,
+    peta_gallery_train_hwc: dict[str, list[np.ndarray]],
+    peta_random_train_hwc: dict[str, np.ndarray],
+    rasio_hard_negative: float = 0.30,
+) -> set[str]:
+    """
+    Menghitung subset hard negative secara eksklusif pada data latih (random_train) terhadap 7 centroid
+    aktor latih tanpa pernah membaca atau menyentuh data validasi (bebas data leakage).
+    Mengembalikan ~30% kunci random_train yang jarak Euclidean-nya paling dekat ke salah satu centroid aktor.
+    """
+    if not peta_gallery_train_hwc or not peta_random_train_hwc:
+        return set()
+
+    model_facenet.eval()
+    daftar_centroid_aktor: list[np.ndarray] = []
+    for slug in sorted(peta_gallery_train_hwc.keys()):
+        daftar_arr = peta_gallery_train_hwc[slug]
+        if not daftar_arr:
+            continue
+        vektor_slug = _ekstrak_daftar_embedding_bersih(daftar_arr, model_facenet)
+        if vektor_slug:
+            daftar_centroid_aktor.append(bentuk_centroid_tahan_outlier(vektor_slug))
+
+    if not daftar_centroid_aktor:
+        return set()
+
+    matriks_centroid = np.stack(daftar_centroid_aktor, axis=0).astype(np.float32)
+    daftar_kunci_rand = sorted(peta_random_train_hwc.keys())
+    vektor_rand_train = _ekstrak_daftar_embedding_bersih(
+        [peta_random_train_hwc[k] for k in daftar_kunci_rand],
+        model_facenet,
+    )
+
+    skor_jarak_min: list[tuple[float, str]] = []
+    for kunci_r, vec_r in zip(daftar_kunci_rand, vektor_rand_train):
+        jarak_ke_semua_centroid = np.linalg.norm(matriks_centroid - vec_r[None, :], axis=1)
+        skor_jarak_min.append((float(np.min(jarak_ke_semua_centroid)), kunci_r))
+
+    skor_jarak_min.sort(key=lambda item: item[0])
+    jumlah_pilih = max(1, int(round(len(skor_jarak_min) * float(rasio_hard_negative))))
+    return {kunci_r for _, kunci_r in skor_jarak_min[:jumlah_pilih]}
+
+
 def evaluasi_pemisahan_validasi_nyata(
     model_facenet: JaringanFaceNet,
     peta_gallery_train_hwc: dict[str, list[np.ndarray]],
@@ -1260,14 +1323,18 @@ def evaluasi_pemisahan_validasi_nyata(
     }
 
     gap_terbatas = min(1.0, max(0.0, gap_median))
+    p10_unknown_val = float(np.percentile(skor_unknown_top1, 10)) if skor_unknown_top1 else 1.0
+    margin_aman_val = max(0.0, p10_unknown_val - float(pilihan["threshold"]))
+    skor_margin_aman = min(1.0, margin_aman_val / 0.15)
     info_svd = hitung_dimensi_efektif_svd(kumpulan_semua_vektor)
     skor_kesehatan_dimensi = min(1.0, float(info_svd["dimensi_efektif_95_persen"]) / 24.0)
     skor_seleksi = round(
-        (0.38 * pilihan["f1_score"])
-        + (0.22 * pilihan["macro_f1_aktor"])
-        + (0.18 * rank1_val)
-        + (0.12 * gap_terbatas)
-        + (0.10 * skor_kesehatan_dimensi),
+        (0.35 * pilihan["f1_score"])
+        + (0.20 * pilihan["macro_f1_aktor"])
+        + (0.17 * rank1_val)
+        + (0.10 * gap_terbatas)
+        + (0.10 * skor_kesehatan_dimensi)
+        + (0.08 * skor_margin_aman),
         4,
     )
 
@@ -1282,6 +1349,7 @@ def evaluasi_pemisahan_validasi_nyata(
         "median_skor_aktor_val": round(median_aktor, 4),
         "median_skor_unknown_val": round(median_unknown, 4),
         "gap_median_val": round(gap_median, 4),
+        "margin_aman_val": round(margin_aman_val, 4),
         "info_svd": info_svd,
     }
 
@@ -1359,8 +1427,11 @@ def latih_model_facenet_triplet_loss(
             path_val = peta_val_aktor[slug][id_v][0]
             daftar_probe_aktor_val_hwc.append((nama_resmi, np.load(str(path_val)).astype(np.float32)))
 
+    peta_random_train_hwc: dict[str, np.ndarray] = {}
     for key_rt in sorted(random_train.keys()):
-        daftar_semua_train_bersih_hwc.append(np.load(str(random_train[key_rt][0])).astype(np.float32))
+        arr_rt = np.load(str(random_train[key_rt][0])).astype(np.float32)
+        peta_random_train_hwc[key_rt] = arr_rt
+        daftar_semua_train_bersih_hwc.append(arr_rt)
 
     daftar_probe_random_val_hwc: list[np.ndarray] = [
         np.load(str(random_val[key_rv][0])).astype(np.float32) for key_rv in sorted(random_val.keys())
@@ -1607,6 +1678,16 @@ def latih_model_facenet_triplet_loss(
                 daftar_probe_aktor_val=daftar_probe_aktor_val_hwc,
                 daftar_probe_random_val=daftar_probe_random_val_hwc,
             )
+
+            # Memperbarui daftar hard negative khusus random_train mulai Epoch 5 (bebas data leakage dari val)
+            if nomor_epoch >= 5 and peta_random_train_hwc:
+                kunci_hard_neg_train = pilih_kunci_hard_negative_train_saja(
+                    model_facenet=jaringan_facenet,
+                    peta_gallery_train_hwc=peta_gallery_train_hwc,
+                    peta_random_train_hwc=peta_random_train_hwc,
+                    rasio_hard_negative=0.30,
+                )
+                antrean_train.perbarui_kunci_random_prioritas(kunci_hard_neg_train, rasio_prioritas=0.50)
 
         rata_loss_train = round(akumulasi_loss_train / max(1, jumlah_batch_train), 4)
         rata_benar_train = round(akumulasi_benar_train / max(1, jumlah_batch_train), 2)

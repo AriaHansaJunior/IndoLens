@@ -178,6 +178,56 @@ def proses_lengkap_citra_wajah_ke_tensor(
     return ubah_array_ke_tensor_chw(wajah_ternormalisasi)
 
 
+def evaluasi_kualitas_potongan_wajah(
+    potongan_wajah,
+    ambang_blur_laplacian: float = 18.0,
+    batas_luminansi_gelap: float = 32.0,
+    batas_luminansi_terang: float = 235.0,
+) -> tuple[bool, str, dict]:
+    """
+    Memeriksa kelayakan kualitas citra potongan wajah sebelum dikirim ke jaringan FaceNet:
+    1. Menghitung ketajaman (variance of Laplacian) pada citra grayscale 160x160 agar konsisten lintas resolusi.
+    2. Menghitung rata-rata luminansi untuk menyaring kondisi terlalu gelap atau washed-out ekstrem.
+    Ambang batas disetel konservatif agar adegan film remang-remang tetap lolos dan hanya frame rusak yang ditolak.
+    """
+    if potongan_wajah is None:
+        return False, "low_quality_empty", {"var_laplacian": 0.0, "mean_luminansi": 0.0}
+
+    array_wajah = np.asarray(potongan_wajah)
+    if array_wajah.size == 0 or array_wajah.ndim < 2:
+        return False, "low_quality_empty", {"var_laplacian": 0.0, "mean_luminansi": 0.0}
+
+    if array_wajah.dtype != np.uint8:
+        array_u8 = np.clip(array_wajah, 0, 255).astype(np.uint8)
+    else:
+        array_u8 = array_wajah
+
+    if array_u8.ndim == 3 and array_u8.shape[2] == 3:
+        citra_abu = cv2.cvtColor(array_u8, cv2.COLOR_BGR2GRAY)
+    else:
+        citra_abu = array_u8
+
+    citra_abu_160 = cv2.resize(
+        citra_abu,
+        (int(UKURAN_RESOLUSI_WAJAH_FACENET[0]), int(UKURAN_RESOLUSI_WAJAH_FACENET[1])),
+        interpolation=cv2.INTER_AREA if min(citra_abu.shape[:2]) > 160 else cv2.INTER_LINEAR,
+    )
+    var_laplacian = float(cv2.Laplacian(citra_abu_160, cv2.CV_64F).var())
+    mean_luminansi = float(np.mean(citra_abu_160))
+    info_kualitas = {
+        "var_laplacian": round(var_laplacian, 2),
+        "mean_luminansi": round(mean_luminansi, 2),
+    }
+
+    if var_laplacian < float(ambang_blur_laplacian):
+        return False, "low_quality_blur", info_kualitas
+
+    if mean_luminansi < float(batas_luminansi_gelap) or mean_luminansi > float(batas_luminansi_terang):
+        return False, "low_quality_exposure", info_kualitas
+
+    return True, "valid", info_kualitas
+
+
 # Menyediakan alias nama fungsi untuk kompatibilitas pemanggilan lintas modul
 resize_image = ubah_ukuran_piksel_wajah
 normalize_image = normalisasi_piksel_standar

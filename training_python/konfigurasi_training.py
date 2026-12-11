@@ -39,8 +39,10 @@ FOLDER_RAW_NEGATIF_BUKAN_WAJAH = FOLDER_DATASET_YOLO_WAJAH / "raw_negatif_bukan_
 FOLDER_SPLIT_YOLO = FOLDER_DATASET_YOLO_WAJAH / "split_yolo"
 FILE_KONFIGURASI_DATA_YOLO_YAML = FOLDER_SPLIT_YOLO / "data_yolo_wajah.yaml"
 
-# Menentukan lokasi struktur folder dataset pengenalan aktor FaceNet dan Triplet Loss (Tahap 03 s/d Tahap 06)
+# Menentukan lokasi struktur folder dataset pengenalan aktor FaceNet dan Triplet Loss (Tahap 00 s/d Tahap 04)
 FOLDER_DATASET_FACENET_AKTOR = FOLDER_DATASET_UTAMA / "dataset_facenet_aktor"
+FOLDER_VIDEO_SUMBER_AKTOR = FOLDER_DATASET_FACENET_AKTOR / "video_sumber"
+FOLDER_KANDIDAT_FRAME_VIDEO = FOLDER_DATASET_FACENET_AKTOR / "kandidat_frame_video"
 FOLDER_WAJAH_AKTOR_TARGET = FOLDER_DATASET_FACENET_AKTOR / "wajah_aktor_target"
 FOLDER_WAJAH_ORANG_RANDOM = FOLDER_DATASET_FACENET_AKTOR / "wajah_orang_random"
 FOLDER_CROP_WAJAH_160X160 = FOLDER_DATASET_FACENET_AKTOR / "crop_wajah_160x160"
@@ -55,8 +57,9 @@ FOLDER_HASIL_EVALUASI_METRIK = FOLDER_ARTEFAK_TRAINING / "04_hasil_evaluasi_dan_
 FOLDER_EMBEDDING_PRODUKSI = FOLDER_MODUL_PYTHON / "embeddings"
 FILE_MANIFEST_EMBEDDING_PRODUKSI = FOLDER_EMBEDDING_PRODUKSI / "manifest.json"
 
-# Mendefinisikan ekstensi file gambar yang didukung di seluruh tahapan dataset
+# Mendefinisikan ekstensi file gambar dan video yang didukung di seluruh tahapan dataset
 DAFTAR_EKSTENSI_GAMBAR_VALID = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp"}
+DAFTAR_EKSTENSI_VIDEO_VALID = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 
 # Mengatur proporsi pembagian dataset YOLOv8 menjadi data latih (train), validasi (val), dan uji (test)
 RASIO_SPLIT_TRAIN_YOLO = 0.80
@@ -154,6 +157,8 @@ def pastikan_semua_folder_tersedia():
         FOLDER_RAW_WAJAH_MANUSIA,
         FOLDER_RAW_NEGATIF_BUKAN_WAJAH,
         FOLDER_SPLIT_YOLO,
+        FOLDER_VIDEO_SUMBER_AKTOR,
+        FOLDER_KANDIDAT_FRAME_VIDEO,
         FOLDER_WAJAH_AKTOR_TARGET,
         FOLDER_WAJAH_ORANG_RANDOM,
         FOLDER_CROP_WAJAH_160X160,

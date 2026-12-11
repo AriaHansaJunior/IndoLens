@@ -303,6 +303,20 @@ def baca_peta_split_tersimpan(path_manifest: Path) -> tuple[dict[str, dict[str, 
     return peta_split_aktor_lama, peta_split_random_lama
 
 
+def ekstrak_kunci_grup_sampel(kunci_sampel: str) -> str:
+    """
+    Mengekstrak kunci grup video dari nama/ID sampel agar seluruh frame yang berasal dari satu klip video
+    (misalnya 'brandon_salim_vid01_f004_w01' -> grup 'brandon_salim_vid01') selalu masuk utuh ke satu split
+    (100% train atau 100% val) dan bebas data leakage. Foto non-video tetap berdiri sebagai grup tunggal.
+    """
+    import re
+
+    cocok_video = re.match(r"^(.+_vid\d+)_f\d+(?:_w\d+)?$", str(kunci_sampel).strip(), flags=re.IGNORECASE)
+    if cocok_video:
+        return cocok_video.group(1).lower()
+    return str(kunci_sampel).strip()
+
+
 def tetapkan_split_train_val_persisten(
     daftar_kunci_unik: list[str],
     peta_split_lama: dict[str, str],
@@ -310,32 +324,74 @@ def tetapkan_split_train_val_persisten(
     seed_acak: int = konfig.NILAI_SEED_ACAK,
 ) -> dict[str, str]:
     """
-    Menetapkan pembagian 'train' (80%) dan 'val' (20%) secara deterministik untuk daftar_kunci_unik,
-    sambil mempertahankan assignment yang sudah ada di peta_split_lama jika seluruh kunci cocok.
+    Menetapkan pembagian 'train' (80%) dan 'val' (20%) secara deterministik berbasis grup video (group-aware):
+    1. Mempertahankan assignment split lama untuk seluruh foto/grup yang sudah tercatat di manifest sebelumnya.
+    2. Mengelompokkan frame dari klip video yang sama (_vidNN_fNNN) ke satu grup atomik agar tidak pernah
+       terpecah ke train dan val secara bersamaan (anti data leakage).
     """
     if not daftar_kunci_unik:
         return {}
 
-    # Apabila seluruh kunci sudah memiliki assignment split valid di manifest sebelumnya, pertahankan 100%
-    if all(k in peta_split_lama for k in daftar_kunci_unik):
-        hasil_lama = {k: peta_split_lama[k] for k in daftar_kunci_unik}
-        if "train" in hasil_lama.values() and "val" in hasil_lama.values():
-            return hasil_lama
-
-    generator_acak = random.Random(seed_acak)
-    daftar_terurut = sorted(daftar_kunci_unik)
-    generator_acak.shuffle(daftar_terurut)
-
-    if len(daftar_terurut) <= 2:
-        return {k: "train" for k in daftar_terurut}
-
-    batas_train = max(2, int(round(len(daftar_terurut) * float(rasio_train))))
-    if batas_train >= len(daftar_terurut) - 1:
-        batas_train = max(1, len(daftar_terurut) - 2)
+    grup_ke_kunci: dict[str, list[str]] = {}
+    for kunci in sorted(daftar_kunci_unik):
+        kunci_grup = ekstrak_kunci_grup_sampel(kunci)
+        grup_ke_kunci.setdefault(kunci_grup, []).append(kunci)
 
     peta_hasil: dict[str, str] = {}
-    for idx, kunci in enumerate(daftar_terurut):
-        peta_hasil[kunci] = "train" if idx < batas_train else "val"
+    daftar_grup_baru: list[str] = []
+    jumlah_train_saat_ini = 0
+    jumlah_val_saat_ini = 0
+
+    for kunci_grup, anggota_grup in sorted(grup_ke_kunci.items()):
+        split_anggota_lama = {peta_split_lama[k] for k in anggota_grup if k in peta_split_lama}
+        if len(split_anggota_lama) == 1 and all(k in peta_split_lama for k in anggota_grup):
+            split_tetap = next(iter(split_anggota_lama))
+            for k in anggota_grup:
+                peta_hasil[k] = split_tetap
+            if split_tetap == "train":
+                jumlah_train_saat_ini += len(anggota_grup)
+            else:
+                jumlah_val_saat_ini += len(anggota_grup)
+        else:
+            daftar_grup_baru.append(kunci_grup)
+
+    if not daftar_grup_baru:
+        if "train" in peta_hasil.values() and "val" in peta_hasil.values():
+            return peta_hasil
+        if len(grup_ke_kunci) <= 2:
+            return {k: "train" for k in daftar_kunci_unik}
+
+    generator_acak = random.Random(seed_acak)
+    generator_acak.shuffle(daftar_grup_baru)
+
+    total_seluruh_sampel = len(daftar_kunci_unik)
+    target_train_total = max(1, int(round(total_seluruh_sampel * float(rasio_train))))
+
+    for idx_g, kunci_grup in enumerate(daftar_grup_baru):
+        anggota_grup = grup_ke_kunci[kunci_grup]
+        sisa_grup_setelah_ini = len(daftar_grup_baru) - idx_g - 1
+
+        # Menjamin subset val tidak kosong bila tersedia lebih dari 1 grup dan masih ada grup tersisa
+        if jumlah_val_saat_ini == 0 and sisa_grup_setelah_ini == 0 and jumlah_train_saat_ini > 0:
+            split_pilih = "val"
+        elif jumlah_train_saat_ini == 0:
+            split_pilih = "train"
+        elif (jumlah_train_saat_ini + len(anggota_grup)) <= target_train_total or (
+            abs((jumlah_train_saat_ini + len(anggota_grup)) - target_train_total)
+            <= abs(jumlah_train_saat_ini - target_train_total)
+            and (jumlah_val_saat_ini > 0 or sisa_grup_setelah_ini > 0)
+        ):
+            split_pilih = "train"
+        else:
+            split_pilih = "val"
+
+        for k in anggota_grup:
+            peta_hasil[k] = split_pilih
+        if split_pilih == "train":
+            jumlah_train_saat_ini += len(anggota_grup)
+        else:
+            jumlah_val_saat_ini += len(anggota_grup)
+
     return peta_hasil
 
 

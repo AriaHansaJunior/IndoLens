@@ -264,19 +264,32 @@ def rangkum_distribusi_skor_validasi(
 
     stat_aktor = stat_array(daftar_skor_aktor_val)
     stat_unk = stat_array(daftar_skor_unknown_val)
+    skor_unk_terurut = sorted(float(x) for x in daftar_skor_unknown_val)
+    skor_unk_terkecil_ke_2 = (
+        round(skor_unk_terurut[1], 4)
+        if len(skor_unk_terurut) >= 2
+        else (round(skor_unk_terurut[0], 4) if skor_unk_terurut else 0.0)
+    )
+
     if daftar_skor_aktor_val:
         batas_atas_aktor = min(
             1.00,
             max(0.42, stat_aktor["p90"] + 0.06, stat_aktor["rata_rata"] + (1.75 * stat_aktor["std"])),
         )
-        # Menjaga margin keamanan minimal 0.03 di bawah persentil-10 Unknown validasi tanpa membanting threshold di bawah median aktor
+        # Menjaga margin keamanan di bawah persentil-10 Unknown dan ekor terkecil kedua Unknown (tahan 1 outlier tunggal)
         if len(daftar_skor_unknown_val) >= 5:
-            batas_aman_unknown = max(0.42, stat_unk["p10"] - 0.03)
+            batas_aman_p10 = max(0.42, stat_unk["p10"] - 0.03)
+            if len(daftar_skor_unknown_val) >= 10:
+                batas_aman_ekor_kedua = max(0.42, skor_unk_terkecil_ke_2 - 0.02)
+                batas_aman_unknown = min(batas_aman_p10, batas_aman_ekor_kedua)
+            else:
+                batas_aman_unknown = batas_aman_p10
+
             if batas_aman_unknown >= stat_aktor["median"]:
                 batas_atas_val = round(min(batas_atas_aktor, batas_aman_unknown), 4)
             else:
                 batas_atas_val = round(
-                    min(batas_atas_aktor, max(stat_aktor["median"], stat_unk["p10"] - 0.01)),
+                    min(batas_atas_aktor, max(stat_aktor["median"], batas_aman_unknown)),
                     4,
                 )
         else:
@@ -287,6 +300,7 @@ def rangkum_distribusi_skor_validasi(
     return {
         "skor_probe_aktor_val": stat_aktor,
         "skor_probe_unknown_val": stat_unk,
+        "skor_unknown_terkecil_ke_2": skor_unk_terkecil_ke_2,
         "gap_median_unknown_vs_aktor": round(stat_unk["median"] - stat_aktor["median"], 4),
         "batas_atas_threshold_validasi": batas_atas_val,
     }
@@ -331,7 +345,7 @@ def pilih_threshold_optimal_tahan_outlier(
         fa_unk = int(baris["false_accept_unknown"])
         nilai_recall = float(baris["recall"])
 
-        if dalam_batas_val and fa_unk <= batas_fa_ketat and nilai_recall >= 0.50:
+        if dalam_batas_val and fa_unk <= batas_fa_ketat and nilai_recall >= 0.45:
             if lebih_unggul(baris, terbaik_utama):
                 terbaik_utama = baris
 
@@ -628,6 +642,10 @@ def kalibrasi_threshold_dan_evaluasi_matrix_f1(
     threshold_optimal = (
         float(baris_terpilih["batas_ambang_jarak"]) if baris_terpilih else float(konfig.BATAS_AMBANG_JARAK_AWAL)
     )
+    skor_unk_min = float(ringkasan_skor_validasi["skor_probe_unknown_val"]["minimum"])
+    skor_unk_ke_2 = float(ringkasan_skor_validasi["skor_unknown_terkecil_ke_2"])
+    kebijakan_threshold["margin_keamanan_ke_unknown_terdekat"] = round(skor_unk_min - threshold_optimal, 4)
+    kebijakan_threshold["margin_keamanan_ke_unknown_ke_2"] = round(skor_unk_ke_2 - threshold_optimal, 4)
 
     # Menghitung prediksi akhir dan Confusion Matrix menggunakan threshold_optimal
     daftar_label_asli_final, daftar_label_prediksi_final, fa_satu_domain_final = prediksi_probe_pada_ambang(

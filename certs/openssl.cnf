@@ -11,13 +11,13 @@ ST = Indonesia
 L = Jakarta
 O = IndoLens
 OU = Development
-CN = 192.168.20.157
+CN = 10.12.218.33
 
 [req_ext]
 subjectAltName = @alt_names
 
 [alt_names]
-IP.1 = 192.168.20.157
+IP.1 = 10.12.218.33
 IP.2 = 127.0.0.1
 DNS.1 = localhost
 DNS.2 = indolens.test

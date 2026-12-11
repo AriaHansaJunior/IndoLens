@@ -376,14 +376,15 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertAlmostEqual(baris_opt["batas_ambang_jarak"], 0.38, places=4)
         self.assertEqual(info_kebijakan["operating_point_aktif"], "tier_1_ketat_tahan_outlier")
 
-        # Memastikan rangkum_distribusi_skor_validasi menjaga batas atas aman 0.03 di bawah p10 Unknown
+        # Memastikan rangkum_distribusi_skor_validasi menjaga batas atas aman di bawah p10 dan ekor ke-2 Unknown (A1)
         ringkasan_val_uji = modul_t4.rangkum_distribusi_skor_validasi(
             [0.35, 0.45, 0.55, 0.65, 0.72, 0.90],
-            [0.74, 0.79, 0.85, 0.95, 1.02, 1.10, 1.15, 1.20],
+            [0.74, 0.79, 0.85, 0.90, 0.95, 0.99, 1.02, 1.10, 1.15, 1.20],
         )
+        self.assertAlmostEqual(ringkasan_val_uji["skor_unknown_terkecil_ke_2"], 0.79, places=4)
         self.assertLessEqual(
             ringkasan_val_uji["batas_atas_threshold_validasi"],
-            ringkasan_val_uji["skor_probe_unknown_val"]["p10"] - 0.029,
+            ringkasan_val_uji["skor_unknown_terkecil_ke_2"] - 0.019,
         )
 
         # Memastikan evaluasi biner dasar (tanpa salah tebak antar-aktor)
@@ -651,6 +652,71 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         vektor_tersebar = torch.nn.functional.normalize(torch.randn(64, 512), p=2, dim=1)
         loss_tersebar = modul_t2.hitung_regularisasi_anti_kolaps_dimensi(vektor_tersebar, target_dimensi_efektif=32.0)
         self.assertLess(float(loss_tersebar.item()), 0.01)
+
+        # Memastikan A3: gerbang kualitas wajah menolak citra sangat buram/gelap dan meloloskan citra tajam bertekstur
+        from utils.image_preprocessor import evaluasi_kualitas_potongan_wajah
+
+        citra_buram = np.full((160, 160, 3), 120, dtype=np.uint8)
+        lolos_b, alasan_b, _ = evaluasi_kualitas_potongan_wajah(citra_buram)
+        self.assertFalse(lolos_b)
+        self.assertEqual(alasan_b, "low_quality_blur")
+
+        citra_gelap = rng.integers(0, 20, (160, 160, 3), dtype=np.uint8)
+        lolos_g, alasan_g, _ = evaluasi_kualitas_potongan_wajah(citra_gelap)
+        self.assertFalse(lolos_g)
+        self.assertIn(alasan_g, {"low_quality_blur", "low_quality_exposure"})
+
+        citra_tajam = rng.integers(55, 205, (160, 160, 3), dtype=np.uint8)
+        lolos_t, alasan_t, _ = evaluasi_kualitas_potongan_wajah(citra_tajam)
+        self.assertTrue(lolos_t)
+        self.assertEqual(alasan_t, "valid")
+
+        # Memastikan A4: pemilihan hard negative berjalan eksklusif pada random_train dan dapat memperbarui antrean
+        jaringan_hn = JaringanFaceNet(dimensi_embedding=512)
+        peta_gal_hn = {
+            "bayu_eko_moektito": [np.random.uniform(-1, 1, (160, 160, 3)).astype(np.float32) for _ in range(3)],
+            "tutus_thomson": [np.random.uniform(-1, 1, (160, 160, 3)).astype(np.float32) for _ in range(3)],
+        }
+        peta_rand_tr_hn = {
+            f"r_{i}": np.random.uniform(-1, 1, (160, 160, 3)).astype(np.float32) for i in range(10)
+        }
+        kunci_hn = modul_t2.pilih_kunci_hard_negative_train_saja(
+            jaringan_hn, peta_gal_hn, peta_rand_tr_hn, rasio_hard_negative=0.30
+        )
+        self.assertEqual(len(kunci_hn), 3)
+        self.assertTrue(kunci_hn.issubset(set(peta_rand_tr_hn.keys())))
+        antrean_mv.perbarui_kunci_random_prioritas(kunci_hn, rasio_prioritas=0.50)
+
+        # Memastikan B3: group-aware split menjaga seluruh frame satu video (_vidNN_fNNN) dalam satu split
+        # sekaligus mempertahankan split foto lama yang sudah tersimpan
+        kunci_grup_uji = [
+            "brandon_salim_01",
+            "brandon_salim_02",
+            "brandon_salim_03",
+            "brandon_salim_vid01_f001_w01",
+            "brandon_salim_vid01_f002_w01",
+            "brandon_salim_vid01_f003_w01",
+            "brandon_salim_vid02_f001_w01",
+            "brandon_salim_vid02_f002_w01",
+        ]
+        split_lama_uji = {
+            "brandon_salim_01": "train",
+            "brandon_salim_02": "train",
+            "brandon_salim_03": "val",
+        }
+        hasil_split_grup = modul_t1.tetapkan_split_train_val_persisten(kunci_grup_uji, split_lama_uji)
+        self.assertEqual(hasil_split_grup["brandon_salim_01"], "train")
+        self.assertEqual(hasil_split_grup["brandon_salim_02"], "train")
+        self.assertEqual(hasil_split_grup["brandon_salim_03"], "val")
+        # Seluruh frame vid01 wajib berada pada split yang sama (tidak boleh terbelah antara train dan val)
+        self.assertEqual(
+            len({hasil_split_grup[k] for k in kunci_grup_uji if "_vid01_" in k}),
+            1,
+        )
+        self.assertEqual(
+            len({hasil_split_grup[k] for k in kunci_grup_uji if "_vid02_" in k}),
+            1,
+        )
 
     def test_07_allowlist_7_aktor_target_dan_penolakan_identitas_lama(self):
         """Memastikan sistem aktif hanya menerima 7 aktor target resmi dan menolak alias maupun aktor non-target lama."""
@@ -923,7 +989,9 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
             async def body(self):
                 return self._body
 
-        crop_valid_160 = np.full((160, 160, 3), 140, dtype=np.uint8)
+        rng_uji = np.random.default_rng(2026)
+        crop_valid_160 = rng_uji.integers(55, 205, (160, 160, 3), dtype=np.uint8)
+        crop_buram_160 = np.full((160, 160, 3), 120, dtype=np.uint8)
         deteksi_palsu = [
             {
                 "bbox": [10, 10, 42, 42],
@@ -936,6 +1004,12 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
                 "confidence": 0.7934,
                 "crop": None,
                 "crop_status": "skipped_invalid_crop",
+            },
+            {
+                "bbox": [20, 20, 110, 110],
+                "confidence": 0.9100,
+                "crop": crop_buram_160,
+                "crop_status": "valid",
             },
             {
                 "bbox": [80, 50, 180, 150],
@@ -973,12 +1047,16 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertEqual(respons_detect["status"], "success")
         self.assertTrue(respons_detect["models_trained"])
         self.assertTrue(respons_detect["gallery_synchronized"])
-        self.assertEqual(respons_detect["faces_count"], 3)
+        self.assertEqual(respons_detect["faces_count"], 4)
         self.assertEqual(respons_detect["facenet_processed_count"], 1)
         self.assertEqual(respons_detect["known_faces_count"], 1)
-        self.assertEqual(respons_detect["unknown_faces_count"], 2)
+        self.assertEqual(respons_detect["unknown_faces_count"], 3)
 
-        wajah_kecil, wajah_tepi, wajah_valid = respons_detect["faces"]
+        wajah_kecil, wajah_tepi, wajah_buram, wajah_valid = respons_detect["faces"]
+        self.assertEqual(wajah_buram["status"], "unknown")
+        self.assertEqual(wajah_buram["facenet_status"], "low_quality")
+        self.assertEqual(wajah_buram["rejection_reason"], "low_quality_blur")
+        self.assertIsNone(wajah_buram["distance"])
         self.assertEqual(wajah_kecil["status"], "unknown")
         self.assertEqual(wajah_kecil["facenet_status"], "face_too_small")
         self.assertEqual(wajah_kecil["rejection_reason"], "face_too_small")
@@ -1011,7 +1089,7 @@ class UjiArsitekturDanPipeline(unittest.TestCase):
         self.assertIn("face.facenet_status === 'skipped_invalid_crop'", teks_camera_js)
         self.assertIn("this.resolveKnownActors(this.latestDetections).then", teks_camera_js)
         self.assertIn("face.rejection_reason", teks_camera_js)
-        self.assertIn("face.candidate_actor", teks_camera_js)
+        self.assertNotIn("face.candidate_actor", teks_camera_js)
 
         # Memastikan endpoint /health tidak memiliki NameError sisa atribut unknown
         with patch.object(yolo_service, "pastikan_model_hasil_training_siap", return_value=(False, "Uji health")):

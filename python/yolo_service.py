@@ -60,6 +60,7 @@ from recognition.embedding_matcher import (
     validasi_sinkronisasi_manifest_dan_model,
     cari_kecocokan_aktor_terdekat,
 )
+from utils.image_preprocessor import evaluasi_kualitas_potongan_wajah
 
 # Menyimpan instance model hasil training, status sinkronisasi signature, dan database embedding referensi di memori
 MODEL_YOLO_AKTIF = None
@@ -900,13 +901,21 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
     durasi_yolo_ms = round((time.perf_counter() - waktu_mulai_yolo) * 1000, 2)
 
     waktu_mulai_facenet = time.perf_counter()
-    daftar_indeks_crop_valid = [
-        indeks_deteksi
-        for indeks_deteksi, item_deteksi in enumerate(daftar_deteksi_yolo)
-        if str(item_deteksi.get("crop_status", "valid")) == "valid"
-        and item_deteksi.get("crop") is not None
-        and getattr(item_deteksi.get("crop"), "size", 0) > 0
-    ]
+    daftar_indeks_crop_valid: list[int] = []
+    peta_penolakan_kualitas: dict[int, str] = {}
+
+    for indeks_deteksi, item_deteksi in enumerate(daftar_deteksi_yolo):
+        if (
+            str(item_deteksi.get("crop_status", "valid")) == "valid"
+            and item_deteksi.get("crop") is not None
+            and getattr(item_deteksi.get("crop"), "size", 0) > 0
+        ):
+            lolos_kualitas, alasan_kualitas, _ = evaluasi_kualitas_potongan_wajah(item_deteksi["crop"])
+            if lolos_kualitas:
+                daftar_indeks_crop_valid.append(indeks_deteksi)
+            else:
+                peta_penolakan_kualitas[indeks_deteksi] = alasan_kualitas
+
     kamus_embedding_per_deteksi: dict[int, np.ndarray] = {}
     galat_embedding_batch: Exception | None = None
 
@@ -945,12 +954,17 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
         potongan_wajah = item_deteksi.get("crop")
         status_crop = str(item_deteksi.get("crop_status", "valid"))
 
+        alasan_kualitas_ditolak = peta_penolakan_kualitas.get(indeks_deteksi)
         data_satu_wajah = {
             "bbox": koordinat_bbox,
             "confidence": round(skor_confidence, 4),
             "embedding_dim": 0,
             "embedding": None,
-            "facenet_status": status_crop if status_crop != "valid" else "no_crop",
+            "facenet_status": (
+                "low_quality"
+                if alasan_kualitas_ditolak is not None
+                else (status_crop if status_crop != "valid" else "no_crop")
+            ),
             "actor": "Unknown",
             "candidate_actor": None,
             "distance": None,
@@ -960,10 +974,19 @@ async def deteksi_dan_kenali_wajah_endpoint(request: Request):
             "second_score": None,
             "margin_diff": None,
             "status": "unknown",
-            "rejection_reason": status_crop if status_crop != "valid" else "no_crop",
+            "rejection_reason": (
+                alasan_kualitas_ditolak
+                if alasan_kualitas_ditolak is not None
+                else (status_crop if status_crop != "valid" else "no_crop")
+            ),
         }
 
-        if status_crop == "valid" and potongan_wajah is not None and getattr(potongan_wajah, "size", 0) > 0:
+        if (
+            alasan_kualitas_ditolak is None
+            and status_crop == "valid"
+            and potongan_wajah is not None
+            and getattr(potongan_wajah, "size", 0) > 0
+        ):
             try:
                 if galat_embedding_batch is not None:
                     raise galat_embedding_batch
